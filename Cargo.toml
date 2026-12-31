@@ -1,6 +1,6 @@
 [package]
 name = "watch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "See what AI agents change in your code, live"
 license = "MIT"
