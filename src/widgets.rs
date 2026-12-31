@@ -166,12 +166,25 @@ pub fn age(t: SystemTime) -> Duration {
 
 pub fn ago(d: Duration) -> String {
     match d.as_secs() {
-        0..=4 => "now".into(),
-        s @ 5..=59 => format!("{s}s"),
+        0..15 => "now".into(),
+        // In steps, so that the window needn't be redrawn every second.
+        s @ 15..60 => format!("{}s", s / 15 * 15),
         s @ 60..=3599 => format!("{}m", s / 60),
         s @ 3600..=86399 => format!("{}h", s / 3600),
         s => format!("{}d", s / 86400),
     }
+}
+
+/// The same as part of a sentence.
+pub fn since(d: Duration) -> String {
+    if d.as_secs() < 15 { "just now".into() } else { format!("{} ago", ago(d)) }
+}
+
+/// How long until `ago` says something else.
+pub fn ago_changes(d: Duration) -> Duration {
+    let s = d.as_secs_f32();
+    let step = if s < 60.0 { 15.0 } else { 60.0 };
+    Duration::from_secs_f32(step - s % step + 0.05)
 }
 
 pub fn split_path(p: &str) -> (&str, &str) {

@@ -1,14 +1,17 @@
 use crate::diff::{DocKind, Mode};
-use crate::engine::{Activity, Cmd, Kind, Source, abs};
+use crate::engine::{Activity, Cmd, Content, Kind, Source, abs};
 use crate::git;
 use crate::help;
+use crate::history;
+use crate::notes::{self, Confirm, Draft};
 use crate::placement::{self, Placement};
+use crate::review::{Note, notes_prompt};
 use crate::session::{Sel, Session, Tab};
 use crate::settings::{Settings, Theme};
 use crate::shell;
 use crate::windows;
 use crate::theme::{self, Palette};
-use crate::view::group;
+use crate::view::{Ask, group};
 use crate::widgets::*;
 use eframe::egui::{self, Align, Align2, Context, FontId, Frame, Key, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, ViewportCommand, pos2, vec2};
 use notify::Watcher;
@@ -79,7 +82,19 @@ pub struct App {
     stale: Arc<AtomicBool>,
     _watcher: Option<notify::RecommendedWatcher>,
     recents: Recents,
+    draft: Option<Draft>,
+    show_notes: bool,
+    confirm: Option<Confirm>,
+    /// A short message at the bottom, whether it is bad news, and since when.
+    toast: Option<(String, bool, Instant)>,
+    /// Looked up when Settings opens: what the editor command leads to, the
+    /// editors on this PC, and the space saved timelines take.
+    editor: Option<(String, shell::Editor)>,
+    editors: Vec<(&'static str, &'static str)>,
+    saved_size: u64,
 }
+
+const TOAST: Duration = Duration::from_secs(6);
 
 /// Knows which recent projects are still there. Looks in the background, since
 /// a disconnected network drive can take many seconds to answer.
@@ -168,6 +183,13 @@ impl App {
             stale,
             _watcher: watcher,
             recents: Recents::default(),
+            draft: None,
+            show_notes: false,
+            confirm: None,
+            toast: None,
+            editor: None,
+            editors: vec![],
+            saved_size: 0,
         };
         app.recents.check(ctx, &app.st.recents);
         if app.st.on_top {
@@ -179,8 +201,10 @@ impl App {
         app
     }
 
+    /// The window keeps its project: its timeline and checkpoint would be lost
+    /// otherwise. Another project gets a window of its own.
     fn open(&mut self, ctx: &Context, path: &Path) {
-        let _lock = windows::Lock::startup();
+        let lock = windows::Lock::startup();
         let repo = git::open(path);
         if let Ok(r) = &repo
             && let Some(w) = windows::find(&windows::key(&r.root))
@@ -191,8 +215,29 @@ impl App {
             }
             return;
         }
+        if self.session.is_some() {
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            // The new window waits for this too.
+            drop(lock);
+            match repo.map(|r| shell::new_window(&r.root)) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.say(format!("Couldn’t open another window: {e}"), true),
+                Err(e) if e.contains("not a git repository") => self.say(format!("“{name}” isn’t a git project, so there is nothing to compare its changes with."), true),
+                Err(e) => self.say(format!("Can’t open “{name}”: {e}"), true),
+            }
+            return;
+        }
         self.save_placement();
         self.show(ctx, repo, path);
+    }
+
+    fn say(&mut self, text: String, bad: bool) {
+        self.toast = Some((text, bad, Instant::now()));
+    }
+
+    /// Whether a dialog has the user's attention.
+    fn busy(&self) -> bool {
+        self.show_settings || self.show_help || self.ask_menu || self.show_notes || self.draft.is_some() || self.confirm.is_some()
     }
 
     fn save_placement(&mut self) {
@@ -253,15 +298,17 @@ impl App {
         if ctrl(Key::O) {
             self.pick_folder(ctx);
         }
-        if ctrl(Key::Comma) {
+        let asking = self.show_notes || self.draft.is_some() || self.confirm.is_some();
+        if ctrl(Key::Comma) && !asking {
             self.show_settings = !self.show_settings;
             self.show_help = false;
         }
-        if ctx.input(|i| i.key_pressed(Key::F1)) {
+        if ctx.input(|i| i.key_pressed(Key::F1)) && !asking {
             self.show_help = !self.show_help;
             self.show_settings = false;
         }
-        if ctrl(Key::F) && self.session.is_some() {
+        let busy = self.busy();
+        if ctrl(Key::F) && self.session.is_some() && !busy {
             (self.find_open, self.focus_find) = (true, true);
         }
         if ctrl(Key::Plus) || ctrl(Key::Equals) {
@@ -281,14 +328,14 @@ impl App {
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             s.send(Cmd::Refresh);
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && self.find_open && !self.show_help && !self.show_settings {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && self.find_open && !busy {
             self.find_open = false;
             if let Some(v) = &mut s.view {
                 v.find.clear();
                 v.search(false);
             }
         }
-        if ctx.memory(|m| m.focused().is_some()) || self.show_settings || self.show_help || self.ask_menu {
+        if ctx.memory(|m| m.focused().is_some()) || busy {
             return;
         }
         let key = |k| ctx.input(|i| i.key_pressed(k) && !i.modifiers.any());
@@ -312,6 +359,13 @@ impl App {
             if key(Key::P) {
                 v.step(false);
             }
+        }
+        if key(Key::R) {
+            s.review_and_next();
+        }
+        if key(Key::C) {
+            self.draft = note_here(s);
+            return;
         }
         let down = key(Key::ArrowDown) || key(Key::J);
         if down || key(Key::ArrowUp) || key(Key::K) {
@@ -365,9 +419,14 @@ impl eframe::App for App {
             if s.just_went_quiet() && self.st.alert_quiet && !ctx.input(|i| i.focused) {
                 ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             }
-            // Keep "12s ago" honest, but only as often as it can change.
-            let age = s.last_edit().map_or(3600, |t| age(t).as_secs());
-            ctx.request_repaint_after(Duration::from_secs(if age < 65 { 1 } else { 20 }));
+            // Keep "15s ago" honest, but redraw only when it would change.
+            ctx.request_repaint_after(s.last_edit().map_or(Duration::from_secs(60), |t| ago_changes(age(t))));
+            if let Some(t) = s.copy.take() {
+                ctx.copy_text(t);
+            }
+            if let Some((t, bad)) = s.news.drain(..).next_back() {
+                self.toast = Some((t, bad, Instant::now()));
+            }
             title = format!("{} – Watch", s.name);
         }
         if title != self.title {
@@ -391,9 +450,21 @@ impl eframe::App for App {
             self.first_run(&ctx, &p);
         } else if self.show_settings {
             self.settings_dialog(&ctx, &p);
-        } else if self.show_help && help::show(&ctx, &p, &mut self.help_page, dialog_frame(&p)) {
-            self.show_help = false;
+        } else if self.show_help {
+            self.show_help = !help::show(&ctx, &p, &mut self.help_page, dialog_frame(&p));
+        } else if self.draft.is_some() {
+            self.note_dialog(&ctx, &p);
+        } else if self.show_notes {
+            self.notes_dialog(&ctx, &p);
+        } else if let Some(c) = &self.confirm
+            && let Some(yes) = notes::confirm(&ctx, &p, c, dialog_frame(&p))
+            && let Some(c) = self.confirm.take()
+            && let Some(s) = &self.session
+            && yes
+        {
+            s.send(Cmd::Restore { path: c.path, to: c.to });
         }
+        self.toast_ui(&ctx, &p);
         if self.st.theme != self.saved.theme {
             theme::apply_preference(&ctx, self.st.theme);
         }
@@ -529,6 +600,12 @@ impl App {
                         s.set_follow(on);
                         self.st.follow = on;
                     }
+                    if !s.state.notes.is_empty() {
+                        let n = s.state.notes.len();
+                        if ui.button(format!("{n} note{}", if n == 1 { "" } else { "s" })).on_hover_text("Your notes for the agent, ready to copy").clicked() {
+                            self.show_notes = true;
+                        }
+                    }
                     source_menu(ui, p, s);
                     let used = ui.min_rect().width();
                     ui.data_mut(|d| d.insert_temp(right_id, used));
@@ -545,10 +622,10 @@ impl App {
 }
 
 fn source_menu(ui: &mut Ui, p: &Palette, s: &mut Session) {
-    let since = format!("Since checkpoint ({})", match age(s.checkpoint) { a if a.as_secs() < 5 => "just now".into(), a => format!("{} ago", ago(a)) });
+    let when = format!("Since checkpoint ({})", since(age(s.checkpoint)));
     let label = match &s.source {
         Source::Uncommitted => "Uncommitted changes".to_string(),
-        Source::Checkpoint => since.clone(),
+        Source::Checkpoint => when.clone(),
         Source::Branch => format!("Compared with {}", s.fork.as_ref().map_or("base", |f| &f.0)),
         Source::Commit(c) => format!("Commit {}", &c[..c.len().min(8)]),
     };
@@ -562,7 +639,7 @@ fn source_menu(ui: &mut Ui, p: &Palette, s: &mut Session) {
             }
         };
         item(ui, Source::Uncommitted, "Uncommitted changes", "Everything not yet committed. Files disappear once the agent commits them.");
-        item(ui, Source::Checkpoint, &since, "Everything that changed since the checkpoint, including what the agent has committed. A checkpoint is set when you open the project.");
+        item(ui, Source::Checkpoint, &when, "Everything that changed since the checkpoint, including what the agent has committed. A checkpoint is set when you open the project.");
         if let Some((name, _)) = &s.fork {
             item(ui, Source::Branch, &format!("Compared with {name}"), "Everything this branch changed since it left that branch, committed or not.");
         }
@@ -570,6 +647,10 @@ fn source_menu(ui: &mut Ui, p: &Palette, s: &mut Session) {
         if ui.button("Set checkpoint now").on_hover_text("Start fresh from the current state, for example before giving an agent its next task. Your files are not touched.").clicked() {
             s.send(Cmd::Checkpoint);
             next = Some(Source::Checkpoint);
+            ui.close();
+        }
+        if ui.button("Copy these changes for an AI review").on_hover_text("Copies every change in this list as one prompt. Files that may hold passwords are left out.").clicked() {
+            s.send(Cmd::Export(None));
             ui.close();
         }
     })
@@ -586,7 +667,7 @@ fn source_menu(ui: &mut Ui, p: &Palette, s: &mut Session) {
 
 impl App {
     fn sidebar(&mut self, ui: &mut Ui, p: &Palette) {
-        let editor = self.st.editor.clone();
+        let st = self.st.clone();
         let Some(s) = &mut self.session else { return };
         let frame = Frame::new().fill(p.panel);
         // The divider takes its highlight from here; everything inside keeps the usual style.
@@ -624,7 +705,7 @@ impl App {
                 });
             }
             match s.tab {
-                Tab::Changes => changes_tab(ui, p, s, &editor),
+                Tab::Changes => changes_tab(ui, p, s, &st),
                 Tab::Activity => timeline_tab(ui, p, s),
                 Tab::Commits => commits_tab(ui, p, s),
                 Tab::Files => files_tab(ui, p, s),
@@ -657,7 +738,7 @@ fn list(ui: &mut Ui, id: &str, h: f32, n: usize, reveal: Option<usize>, mut add:
     ui.data_mut(|d| d.insert_temp(state_id, out.state.clamped_offset().y));
 }
 
-fn changes_tab(ui: &mut Ui, p: &Palette, s: &mut Session, editor: &str) {
+fn changes_tab(ui: &mut Ui, p: &Palette, s: &mut Session, st: &Settings) {
     if let Some(c) = s.commit.clone().filter(|_| matches!(s.source, Source::Commit(_))) {
         let mut close = false;
         Frame::new().fill(p.raised).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
@@ -677,9 +758,14 @@ fn changes_tab(ui: &mut Ui, p: &Palette, s: &mut Session, editor: &str) {
     let (adds, dels) = shown.iter().fold((0, 0), |(a, d), &i| (a + s.files[i].adds, d + s.files[i].dels));
     let unseen = shown.iter().filter(|&&i| s.unseen(&s.files[i])).count();
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let left = format!("{} file{}{}", group(shown.len() as u32), if shown.len() == 1 { "" } else { "s" }, if unseen > 0 { format!(" · {unseen} unseen") } else { String::new() });
-    ui.painter().text(pos2(bar.min.x + 16.0, bar.center().y), Align2::LEFT_CENTER, left, FontId::proportional(12.0), p.dim);
-    counts(ui.painter(), p, bar.max.x - 16.0, bar.center().y, adds, dels);
+    let done = shown.iter().filter(|&&i| s.reviewed(&s.files[i])).count();
+    let total = group(shown.len() as u32);
+    let mut left = if done > 0 { format!("{done} of {total} reviewed") } else { format!("{total} file{}", if shown.len() == 1 { "" } else { "s" }) };
+    if unseen > 0 {
+        left += &format!(" · {unseen} unseen");
+    }
+    let used = counts(ui.painter(), p, bar.max.x - 16.0, bar.center().y, adds, dels);
+    fit(ui.painter(), bar.min.x + 16.0, bar.center().y, &left, FontId::proportional(12.0), p.dim, bar.width() - 40.0 - used);
     if unseen > 0 && ui.interact(bar, ui.scope_id().with("seen"), Sense::click()).on_hover_text("Click to mark all as seen").clicked() {
         s.mark_all_seen();
     }
@@ -700,7 +786,8 @@ fn changes_tab(ui: &mut Ui, p: &Palette, s: &mut Session, editor: &str) {
         _ => None,
     };
     let reveal = if std::mem::take(&mut s.scroll_list) { cur } else { None };
-    let mut picked = None;
+    let live = !matches!(s.source, Source::Commit(_));
+    let (mut picked, mut toggle, mut export, mut told) = (None, None, None, None);
     list(ui, "changes", ROW, shown.len(), reveal, |ui, n| {
         let f = &s.files[shown[n]];
         let (r, resp) = row(ui, p, ROW, cur == Some(n), &f.path);
@@ -710,22 +797,40 @@ fn changes_tab(ui: &mut Ui, p: &Palette, s: &mut Session, editor: &str) {
         let letter = if f.status == '?' { 'A' } else { f.status };
         pt.text(pos2(r.min.x + 6.0, mid), Align2::CENTER_CENTER, letter, theme::bold(12.0), status_color(p, f.status));
         let mut right = r.max.x;
+        let reviewed = s.reviewed(f);
+        if live {
+            let spot = egui::Rect::from_center_size(pos2(r.max.x - 5.0, mid), vec2(22.0, ROW));
+            let tick = ui.interact(spot, resp.id.with("tick"), Sense::click());
+            tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, reviewed, format!("Reviewed {}", f.path)));
+            if reviewed || resp.hovered() || tick.hovered() {
+                let c = if reviewed { p.add } else if tick.hovered() { p.text } else { p.faint };
+                pt.text(spot.center(), Align2::CENTER_CENTER, "\u{E73E}", theme::icon(12.0), c);
+            }
+            if tick.on_hover_text(if reviewed { "Reviewed. The mark goes away if the file is edited again." } else { "Mark as reviewed (R)" }).clicked() {
+                toggle = Some(f.path.clone());
+            }
+            right -= 20.0;
+        }
         right -= counts(pt, p, right, mid, f.adds, f.dels);
+        if st.warn_risky && !f.risks.is_empty() {
+            pt.text(pos2(right - 7.0, mid), Align2::CENTER_CENTER, "\u{E7BA}", theme::icon(12.0), p.warn);
+            right -= 18.0;
+        }
         if s.unseen(f) {
             pt.circle_filled(pos2(right - 4.0, mid), 3.0, p.accent);
             right -= 14.0;
         }
         let x = r.min.x + 20.0;
         let font = if s.unseen(f) { theme::bold(13.5) } else { FontId::proportional(13.5) };
-        let w = fit(pt, x, mid, name, font, if f.status == 'D' { p.dim } else { p.text }, right - x - 6.0);
+        let w = fit(pt, x, mid, name, font, if f.status == 'D' || reviewed { p.dim } else { p.text }, right - x - 6.0);
         let place = match &f.orig {
             Some(o) => came_from(o, &f.path),
             None => dir.to_string(),
         };
         fit(pt, x + w + 8.0, mid, &place, FontId::proportional(12.0), p.faint, right - x - w - 16.0);
-        let hot = f.modified.map(age).filter(|a| *a < Duration::from_secs(4) && !matches!(s.source, Source::Commit(_)));
+        let hot = f.modified.map(age).filter(|a| *a < Duration::from_millis(2500) && !matches!(s.source, Source::Commit(_)));
         if let Some(a) = hot {
-            let k = 1.0 - a.as_secs_f32() / 4.0;
+            let k = 1.0 - a.as_secs_f32() / 2.5;
             pt.rect_filled(egui::Rect::from_min_size(pos2(r.min.x - 14.0, r.min.y + 4.0), vec2(3.0, ROW - 8.0)), 1.5, p.accent.gamma_multiply(k));
             ui.ctx().request_repaint_after(Duration::from_millis(66));
         }
@@ -733,20 +838,47 @@ fn changes_tab(ui: &mut Ui, p: &Palette, s: &mut Session, editor: &str) {
             picked = Some(f.path.clone());
         }
         let file = abs(&s.root, &f.path);
-        resp.context_menu(|ui| file_menu(ui, &file, &f.path, editor, 1));
-        let when = f.modified.map_or(String::new(), |m| format!(", saved {} ago", ago(age(m))));
+        resp.context_menu(|ui| {
+            if ui.button("Copy this change for an AI review").clicked() {
+                export = Some(f.path.clone());
+                ui.close();
+            }
+            ui.separator();
+            if let Some(t) = file_menu(ui, &file, &f.path, &st.editor, 1) {
+                told = Some(t);
+            }
+        });
+        let when = f.modified.map_or(String::new(), |m| format!(", saved {}", since(age(m))));
         let from = f.orig.as_ref().map_or(String::new(), |o| format!("\nfrom {o}"));
-        resp.on_hover_text(format!("{}{from}\n{}{when}", f.path, status_word(f.status)));
+        let risks = if st.warn_risky { f.risks.iter().map(|r| format!("\n⚠ {r}")).collect() } else { String::new() };
+        resp.on_hover_text(format!("{}{from}\n{}{when}{risks}", f.path, status_word(f.status)));
     });
+    s.news.extend(told);
+    if let Some(p) = toggle {
+        s.toggle_reviewed(&p);
+    }
+    if let Some(p) = export {
+        s.send(Cmd::Export(Some(p)));
+    }
     if let Some(path) = picked {
         s.pick(Sel::Change(path));
     }
 }
 
-fn file_menu(ui: &mut Ui, file: &Path, rel: &str, editor: &str, line: u32) {
-    let mut done = false;
+/// What to look at right now, as a note about to be written.
+fn note_here(s: &Session) -> Option<Draft> {
+    let f = s.shown.as_ref()?;
+    let (code, lines, removed) = match s.view.as_ref().and_then(|v| v.picked()) {
+        Some((c, l, r)) => (c, Some(l), r),
+        None => (String::new(), None, false),
+    };
+    Some(Draft::new(Note { path: f.path.clone(), lines, removed, code, text: String::new() }))
+}
+
+fn file_menu(ui: &mut Ui, file: &Path, rel: &str, editor: &str, line: u32) -> Option<(String, bool)> {
+    let (mut done, mut told) = (false, None);
     if ui.add_enabled(file.is_file(), egui::Button::new("Open in editor")).clicked() {
-        shell::open_in_editor(editor, file, line);
+        told = shell::open_in_editor(editor, file, line);
         done = true;
     }
     if ui.button("Show in Explorer").clicked() {
@@ -764,6 +896,7 @@ fn file_menu(ui: &mut Ui, file: &Path, rel: &str, editor: &str, line: u32) {
     if done {
         ui.close();
     }
+    told
 }
 
 fn timeline_tab(ui: &mut Ui, p: &Palette, s: &mut Session) {
@@ -957,6 +1090,8 @@ impl App {
             };
             let file = abs(&s.root, &f.path);
             let line = s.view.as_ref().map_or(1, |v| v.line());
+            let (mut told, mut confirm) = (None, None);
+            let live = !matches!(s.source, Source::Commit(_));
             // Where space is short the name matters more than buttons that have keys.
             let narrow = ui.available_width() < 470.0;
             Frame::new().fill(p.panel).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
@@ -965,7 +1100,28 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.menu_button("⋯", |ui| {
                             ui.set_min_width(220.0);
-                            file_menu(ui, &file, &f.path, &self.st.editor, line);
+                            told = file_menu(ui, &file, &f.path, &self.st.editor, line);
+                            ui.separator();
+                            if ui.button("Add a note for the agent… (C)").clicked() {
+                                self.draft = note_here(s);
+                                ui.close();
+                            }
+                            if edit.is_none() && !browsing {
+                                if ui.button("Copy this change for an AI review").clicked() {
+                                    s.send(Cmd::Export(Some(f.path.clone())));
+                                    ui.close();
+                                }
+                                if live && !s.settled && f.status != 'S' && ui.button("Undo all changes to this file…").clicked() {
+                                    let gone = f.base == Content::None;
+                                    confirm = Some(Confirm {
+                                        path: f.path.clone(),
+                                        to: f.base.clone(),
+                                        title: if gone { "Delete this new file?" } else { "Undo all changes to this file?" }.into(),
+                                        text: if gone { "It did not exist before. Its contents stay in the timeline, so you can restore it from there." } else { "It goes back to how it was before the changes shown here. The version it has now stays in the timeline, so you can undo this as well." }.into(),
+                                    });
+                                    ui.close();
+                                }
+                            }
                             ui.separator();
                             checkbox(ui, p, &mut self.st.ignore_ws, "Ignore whitespace (W)");
                             ui.label(RichText::new("Unchanged lines around edits").small().color(p.dim));
@@ -1024,6 +1180,7 @@ impl App {
             if let Some(i) = edit {
                 let n = edits.iter().position(|e| *e == i);
                 let mut act = None;
+                let latest = s.files.iter().any(|x| x.path == now) || abs(&s.root, &now).is_file();
                 banner(ui, p, |ui| {
                     if icon_button(ui, p, "\u{E76B}", "Earlier edit to this file", n.is_some_and(|n| n > 0)).clicked() {
                         act = Some(Some(false));
@@ -1032,11 +1189,35 @@ impl App {
                         act = Some(Some(true));
                     }
                     let when = f.modified.map_or(String::new(), |t| ago(age(t)));
-                    let pos = n.map_or(String::new(), |n| format!("Edit {} of {} to this file · ", n + 1, edits.len()));
-                    ui.label(RichText::new(format!("{pos}{} · {when}", status_word(f.status))).color(p.dim));
-                    if ui.button("Show current version").clicked() {
+                    let pos = n.map_or(String::new(), |n| format!("Edit {} of {}", n + 1, edits.len()));
+                    let word = if narrow { String::new() } else { format!(" · {}", status_word(f.status)) };
+                    ui.label(RichText::new(format!("{pos}{word} · {when}")).color(p.dim));
+                    if ui.button("Show current").on_hover_text("Go to this file as it is now").clicked() {
                         act = Some(None);
                     }
+                    ui.menu_button("Restore  ⏷", |ui| {
+                        ui.set_min_width(230.0);
+                        for (label, to, which) in [("File as it was after this edit…", &f.target, "right after"), ("File as it was before this edit…", &f.base, "right before")] {
+                            let kept = !matches!(to, Content::Work(_));
+                            if ui.add_enabled(kept, egui::Button::new(label)).clicked() {
+                                let gone = *to == Content::None;
+                                confirm = Some(Confirm {
+                                    path: now.clone(),
+                                    to: to.clone(),
+                                    title: if gone { "Delete this file?" } else { "Restore this version?" }.into(),
+                                    text: format!(
+                                        "{} {which} this edit, made {}. {}",
+                                        if gone { "The file did not exist" } else { "The whole file goes back to how it was" },
+                                        f.modified.map_or("earlier".into(), |t| since(age(t))),
+                                        if latest { "The version it has now stays in the timeline, so you can undo this as well." } else { "The file does not exist right now, so nothing is replaced." }
+                                    ),
+                                });
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Put the file back to this point in its history");
                 });
                 match act {
                     Some(Some(fwd)) => s.step_edit(fwd, true),
@@ -1048,20 +1229,54 @@ impl App {
                 banner(ui, p, |ui| {
                     ui.label(RichText::new("This file no longer differs: it was committed or reverted. This is the last diff.").color(p.dim));
                 });
-            } else if !edits.is_empty() {
-                let mut go = false;
+            } else if live && !browsing {
+                let (mut go, mut mark) = (false, false);
+                let reviewed = s.reviewed(&f);
                 banner(ui, p, |ui| {
-                    let t = format!("Edited {} time{} while watching", edits.len(), if edits.len() == 1 { "" } else { "s" });
-                    ui.label(RichText::new(t).color(p.dim));
-                    go = ui.button("Step through edits").clicked();
+                    if edits.is_empty() {
+                        ui.label(RichText::new("Changed before Watch was opened").color(p.dim));
+                    } else {
+                        ui.label(RichText::new(format!("Edited {} time{}", edits.len(), if edits.len() == 1 { "" } else { "s" })).color(p.dim));
+                        go = ui.button("Step through edits").clicked();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        mark = pill(ui, p, "Reviewed", reviewed, "Mark this file as reviewed and go to the next one (R). The mark goes away if the file is edited again.").clicked();
+                    });
                 });
+                if mark {
+                    s.review_and_next();
+                }
                 if go {
                     s.tab = Tab::Activity;
                     s.pick(Sel::Edit(*edits.last().unwrap()));
                 }
             }
 
+            if self.st.warn_risky && edit.is_none() && !browsing && !f.risks.is_empty() {
+                let mut ask = false;
+                let text = f.risks.join(" · ");
+                Frame::new().fill(p.warn.gamma_multiply(0.14)).inner_margin(Margin::symmetric(12, 5)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ask = ui.button("Ask the agent…").on_hover_text("Write a note about this").clicked();
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.label(RichText::new("\u{E7BA}").font(theme::icon(13.0)).color(p.warn));
+                                ui.add(egui::Label::new(RichText::new(&text).color(p.text)).truncate()).on_hover_text(&text);
+                            });
+                        });
+                    });
+                });
+                if ask {
+                    self.draft = Some(Draft::new(Note { path: f.path.clone(), text: format!("Why was this needed? {}.", f.risks.join(". ")), ..Default::default() }));
+                }
+            }
+            self.confirm = confirm.or(self.confirm.take());
+            s.news.extend(told);
+
+            let covered = self.show_settings || self.show_help || self.ask_menu || self.show_notes || self.draft.is_some() || self.confirm.is_some();
             let Some(v) = &mut s.view else { return };
+            v.covered = covered;
             if self.find_open {
                 banner(ui, p, |ui| {
                     let r = ui.add(TextEdit::singleline(&mut v.find).hint_text("Find in this diff").desired_width(260.0).margin(Margin::symmetric(8, 4)));
@@ -1107,8 +1322,10 @@ impl App {
                     ui.label(RichText::new(t).color(p.dim));
                 });
             }
-            if let Some(line) = v.ui(ui, p, self.st.font_size) {
-                shell::open_in_editor(&self.st.editor, &file, line);
+            match v.ui(ui, p, self.st.font_size) {
+                Some(Ask::Open(line)) => s.news.extend(shell::open_in_editor(&self.st.editor, &file, line)),
+                Some(Ask::Note) => self.draft = note_here(s),
+                None => {}
             }
         });
     }
@@ -1231,6 +1448,69 @@ impl App {
         }
     }
 
+    fn note_dialog(&mut self, ctx: &Context, p: &Palette) {
+        let Some(d) = &mut self.draft else { return };
+        let done = notes::write(ctx, p, d, dialog_frame(p));
+        if matches!(done, notes::Done::Keep) {
+            return;
+        }
+        let (Some(d), Some(s)) = (self.draft.take(), &mut self.session) else { return };
+        match done {
+            notes::Done::Save => match d.at.and_then(|i| s.state.notes.get_mut(i)) {
+                Some(n) => *n = d.note,
+                None => {
+                    s.state.notes.push(d.note);
+                    self.say("Note saved. Add more, then copy them all from the top bar.".into(), false);
+                }
+            },
+            notes::Done::Copy => {
+                ctx.copy_text(notes_prompt(&[d.note]));
+                self.say("Copied. Paste it into your AI tool.".into(), false);
+            }
+            _ => {}
+        }
+    }
+
+    fn notes_dialog(&mut self, ctx: &Context, p: &Palette) {
+        let Some(s) = &mut self.session else { return };
+        let act = notes::list(ctx, p, &s.state.notes, dialog_frame(p));
+        match act {
+            Some(notes::Act::Edit(i)) => self.draft = Some(Draft { note: s.state.notes[i].clone(), at: Some(i), fresh: true }),
+            Some(notes::Act::Remove(i)) => {
+                s.state.notes.remove(i);
+            }
+            Some(notes::Act::Clear) => s.state.notes.clear(),
+            Some(notes::Act::Copy) => {
+                let n = s.state.notes.len();
+                ctx.copy_text(notes_prompt(&s.state.notes));
+                self.say(format!("Copied {n} note{}. Paste into your AI tool.", if n == 1 { "" } else { "s" }), false);
+                self.show_notes = false;
+                return;
+            }
+            Some(notes::Act::Close) => self.show_notes = false,
+            None => {}
+        }
+        self.show_notes &= self.session.as_ref().is_some_and(|s| !s.state.notes.is_empty());
+    }
+
+    fn toast_ui(&mut self, ctx: &Context, p: &Palette) {
+        let Some((text, bad, at)) = &self.toast else { return };
+        let Some(left) = TOAST.checked_sub(at.elapsed()).filter(|d| !d.is_zero()) else {
+            self.toast = None;
+            return;
+        };
+        ctx.request_repaint_after(left);
+        let r = egui::Area::new(egui::Id::unique("toast")).order(egui::Order::Tooltip).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -22.0)).show(ctx, |ui| {
+            Frame::new().fill(p.panel).stroke(Stroke::new(1.0, if *bad { p.warn } else { p.border })).corner_radius(9).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 80.0).min(560.0));
+                ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
+            });
+        });
+        if r.response.interact(Sense::click()).clicked() {
+            self.toast = None;
+        }
+    }
+
     fn set_menu(&mut self, on: bool) {
         self.menu_error = shell::set_menu(on).err().map(|e| format!("Windows refused the change: {e}"));
         self.menu_on = shell::menu_enabled();
@@ -1262,10 +1542,20 @@ impl App {
 
     fn settings_dialog(&mut self, ctx: &Context, p: &Palette) {
         self.menu_on = shell::menu_enabled();
+        if self.editor.is_none() {
+            self.editors = shell::editors();
+            self.saved_size = history::size();
+        }
+        if self.editor.as_ref().is_none_or(|e| e.0 != self.st.editor) {
+            self.editor = Some((self.st.editor.clone(), shell::editor(&self.st.editor)));
+        }
+        let screen = ctx.content_rect().size();
         let r = Modal::new(egui::Id::unique("settings")).frame(dialog_frame(p)).show(ctx, |ui| {
-            ui.set_width(440.0);
+            ui.set_width(460.0);
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.heading("Settings");
+            ScrollArea::vertical().max_height((screen.y - 160.0).max(120.0)).show(ui, |ui| {
+            ui.set_max_width(ui.available_width() - 12.0);
             let line = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
                 ui.horizontal(|ui| {
                     ui.label(label);
@@ -1280,10 +1570,49 @@ impl App {
             line(ui, "Code size", &mut |ui| {
                 ui.add(egui::Slider::new(&mut self.st.font_size, 8.0..=28.0).step_by(1.0));
             });
-            line(ui, "Editor command", &mut |ui| {
-                ui.add(TextEdit::singleline(&mut self.st.editor).desired_width(200.0).hint_text("code, cursor, zed…"));
+            line(ui, "Open files in", &mut |ui| {
+                ui.menu_button("⏷", |ui| {
+                    ui.set_min_width(180.0);
+                    if ui.button("Choose for me").clicked() {
+                        self.st.editor.clear();
+                        ui.close();
+                    }
+                    for (name, command) in &self.editors {
+                        if ui.button(*name).clicked() {
+                            self.st.editor = command.to_string();
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Editors found on this PC");
+                ui.add(TextEdit::singleline(&mut self.st.editor).desired_width(200.0).hint_text("Choose for me"));
             });
-            ui.label(RichText::new("A program on your PATH, or a full path to one. Notepad is used if it isn’t found.").small().color(p.dim));
+            if let Some((_, e)) = &self.editor {
+                let (t, c) = if e.asked { (format!("Opens {}. You can also type a command or the full path of a program.", e.name), p.dim) } else { (format!("Not found on this PC, so {} is used instead.", e.name), p.warn) };
+                ui.label(RichText::new(t).small().color(c));
+            }
+            ui.separator();
+            checkbox(ui, p, &mut self.st.history, "Keep the timeline after closing");
+            if self.st.history {
+                line(ui, "Use at most", &mut |ui| {
+                    if let Some(n) = segmented(ui, p, self.st.history_mb, &[(100, "100 MB", ""), (250, "250 MB", ""), (500, "500 MB", ""), (crate::settings::MAX_HISTORY_MB, "1 GB", "")]) {
+                        self.st.history_mb = n;
+                    }
+                });
+                line(ui, "Delete after", &mut |ui| {
+                    if let Some(n) = segmented(ui, p, self.st.history_days, &[(7, "7 days", ""), (30, "30 days", ""), (90, "90 days", ""), (0, "Never", "Only when space runs out")]) {
+                        self.st.history_days = n;
+                    }
+                });
+            }
+            line(ui, &format!("Using {:.1} MB for all projects", self.saved_size as f64 / 1048576.0), &mut |ui| {
+                if ui.add_enabled(self.saved_size > 0, egui::Button::new("Delete saved timelines")).clicked() {
+                    history::clear();
+                    self.saved_size = history::size();
+                }
+            });
+            ui.add(egui::Label::new(RichText::new("The oldest go first. Saved as ordinary files on this PC, not encrypted. Contents of files that may hold passwords are never saved.").small().color(p.dim)).wrap());
             ui.separator();
             let mut on = self.menu_on;
             if checkbox(ui, p, &mut on, "Show “Watch Changes” when right-clicking folders").changed() {
@@ -1293,14 +1622,17 @@ impl App {
                 ui.label(RichText::new(e).color(p.del));
             }
             checkbox(ui, p, &mut self.st.on_top, "Keep window on top");
+            checkbox(ui, p, &mut self.st.warn_risky, "Warn about risky changes, such as deleted tests");
             checkbox(ui, p, &mut self.st.alert_quiet, "Flash the taskbar when edits stop for 45 seconds");
             ui.separator();
-            ui.add(egui::Label::new(RichText::new("Shortcuts:  ↑ ↓ files  ·  N P changes  ·  1 2 3 views  ·  F follow  ·  W whitespace  ·  Ctrl+F find  ·  Ctrl+ + − code size  ·  F5 refresh  ·  F1 help").small().color(p.dim)).wrap());
-            ui.label(RichText::new(format!("Watch {}. It only ever reads your project.", env!("CARGO_PKG_VERSION"))).small().color(p.dim));
+            ui.add(egui::Label::new(RichText::new("Shortcuts:  ↑ ↓ files  ·  N P changes  ·  1 2 3 views  ·  F follow  ·  R reviewed  ·  C note  ·   W whitespace  ·  Ctrl+F find  ·  Ctrl+ + − code size  ·  F5 refresh  ·  F1 help").small().color(p.dim)).wrap());
+            ui.label(RichText::new(format!("Watch {}. It changes a file only when you ask it to restore one.", env!("CARGO_PKG_VERSION"))).small().color(p.dim));
+            });
             ui.button("Done").clicked()
         });
         if r.inner || r.should_close() {
             self.show_settings = false;
+            self.editor = None;
         }
     }
 }

@@ -4,7 +4,9 @@
 use crate::agents::{self, Agent};
 use crate::engine::{self, Activity, Cmd, Content, FileEntry, Kind, Msg, Outbox, Source};
 use crate::git::{Commit, Head, Repo};
+use crate::history::{self, Limits};
 use crate::loader::{self, Request};
+use crate::review::State;
 use crate::settings::Settings;
 use crate::store::Store;
 use crate::view::View;
@@ -100,6 +102,17 @@ pub struct Session {
     ignore_ws: bool,
     pub scroll_list: bool,
     alerted: bool,
+    /// Absolute index of the first edit made since Watch was opened.
+    live_from: usize,
+    /// Review marks and notes for the agent.
+    pub state: State,
+    saved: State,
+    dir: PathBuf,
+    limits: Limits,
+    /// Things to tell the user, and whether they are bad news.
+    pub news: Vec<(String, bool)>,
+    /// Text on its way to the clipboard.
+    pub copy: Option<String>,
 }
 
 impl Session {
@@ -109,10 +122,12 @@ impl Session {
         let store = Arc::new(Mutex::new(Store::default()));
         let root = repo.root.clone();
         let alive = Arc::new(());
+        let (limits, dir) = (Limits::of(st), history::folder(&root));
+        let state = if limits.on { State::load(&dir) } else { State::default() };
         agents::start(root.clone(), Arc::downgrade(&alive), out.clone());
         Session {
             loader: loader::start(root.clone(), store.clone(), out.clone()),
-            tx: engine::start(repo, store, out),
+            tx: engine::start(repo, store, out, limits),
             name: root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned()),
             root,
             rx,
@@ -147,6 +162,13 @@ impl Session {
             ignore_ws: st.ignore_ws,
             scroll_list: false,
             alerted: true,
+            live_from: 0,
+            saved: state.clone(),
+            state,
+            dir,
+            limits,
+            news: vec![],
+            copy: None,
         }
     }
 
@@ -166,6 +188,22 @@ impl Session {
                 Msg::Files(source, files) if source == self.source => self.set_files(files),
                 Msg::Files(..) => {}
                 Msg::Activity(list) => self.add_activity(list),
+                Msg::History(list) => {
+                    self.activity = list.into();
+                    self.live_from = self.activity.len();
+                }
+                Msg::Restored(r) => self.news.push(match r {
+                    Ok(t) => (t, false),
+                    Err(t) => (t, true),
+                }),
+                Msg::Export { text, files } => {
+                    if files > 0 {
+                        self.copy = Some(text);
+                        self.news.push((format!("Copied the changes in {files} file{}. Paste into any AI tool for a review.", if files == 1 { "" } else { "s" }), false));
+                    } else {
+                        self.news.push(("There are no text changes to copy.".into(), true));
+                    }
+                }
                 Msg::Commits(c) => self.commits = Some(c),
                 Msg::AllFiles(f) => self.all_files = Some(f),
                 Msg::CheckpointSet(t) => self.checkpoint = t,
@@ -189,6 +227,17 @@ impl Session {
         if st.ignore_ws != self.ignore_ws {
             self.ignore_ws = st.ignore_ws;
             self.reload(false);
+        }
+        let limits = Limits::of(st);
+        if limits != self.limits {
+            self.limits = limits;
+            self.send(Cmd::Keep(limits));
+        }
+        if self.state != self.saved {
+            if limits.on {
+                self.state.save(&self.dir);
+            }
+            self.saved = self.state.clone();
         }
         self.run_follow();
     }
@@ -224,6 +273,7 @@ impl Session {
             self.follow_to = None;
         }
         self.activity.remove(i);
+        self.live_from = self.live_from.min(self.base + self.activity.len());
         if let Some(Sel::Edit(e)) = &mut self.sel
             && *e > i + self.base
         {
@@ -318,6 +368,35 @@ impl Session {
         }
     }
 
+    /// Editing a file again makes its mark go away.
+    pub fn reviewed(&self, f: &FileEntry) -> bool {
+        !matches!(self.source, Source::Commit(_)) && self.state.reviewed.get(&f.path) == Some(&f.version)
+    }
+
+    pub fn toggle_reviewed(&mut self, path: &str) {
+        let Some(f) = self.files.iter().find(|f| f.path == path).filter(|_| !matches!(self.source, Source::Commit(_))) else { return };
+        if self.reviewed(f) {
+            self.state.reviewed.remove(path);
+        } else {
+            self.state.reviewed.insert(path.to_string(), f.version);
+        }
+    }
+
+    /// Marks the file on screen and moves on to the next one that needs a look.
+    pub fn review_and_next(&mut self) {
+        let Some(Sel::Change(p)) = self.sel.clone() else { return };
+        self.toggle_reviewed(&p);
+        let Some(at) = self.files.iter().position(|f| f.path == p) else { return };
+        if self.reviewed(&self.files[at]) {
+            let n = self.files.len();
+            let next = (1..n).map(|k| &self.files[(at + k) % n]).find(|f| !self.reviewed(f)).map(|f| f.path.clone());
+            match next {
+                Some(p) => self.pick(Sel::Change(p)),
+                None => self.news.push(("Every changed file is reviewed.".into(), false)),
+            }
+        }
+    }
+
     pub fn mark_all_seen(&mut self) {
         self.seen = self.files.iter().map(|f| (f.path.clone(), f.version)).collect();
     }
@@ -330,7 +409,7 @@ impl Session {
                 let work = Content::Work(p.clone());
                 Some(match self.files.iter().find(|f| f.path == *p && f.target == work) {
                     Some(f) => f.clone(),
-                    None => FileEntry { path: p.clone(), orig: None, status: ' ', base: work.clone(), target: work, version: 0, modified: None, adds: 0, dels: 0, counted: true },
+                    None => FileEntry { path: p.clone(), orig: None, status: ' ', base: work.clone(), target: work, version: 0, modified: None, adds: 0, dels: 0, counted: true, risks: vec![] },
                 })
             }
         };
@@ -360,7 +439,7 @@ impl Session {
             if matches!(self.source, Source::Commit(_)) {
                 self.set_source(Source::Uncommitted, None);
             }
-            let newest = self.activity.iter().rev().find_map(|a| match &a.kind {
+            let newest = self.live().find_map(|a| match &a.kind {
                 Kind::Edit { path, before, status, .. } if *status != 'D' => Some(Follow { listed: true, ..Follow::new(path, before, 'M') }),
                 _ => None,
             });
@@ -371,7 +450,7 @@ impl Session {
     fn edit(&self, i: usize) -> Option<FileEntry> {
         let a = self.activity.get(i.checked_sub(self.base)?)?;
         let Kind::Edit { path, orig, status, before, after, adds, dels } = &a.kind else { return None };
-        Some(FileEntry { path: path.clone(), orig: orig.clone(), status: *status, base: before.clone(), target: after.clone(), version: 0, modified: Some(a.time), adds: *adds, dels: *dels, counted: true })
+        Some(FileEntry { path: path.clone(), orig: orig.clone(), status: *status, base: before.clone(), target: after.clone(), version: 0, modified: Some(a.time), adds: *adds, dels: *dels, counted: true, risks: vec![] })
     }
 
     /// Steps to the previous or next edit, optionally staying within one file.
@@ -437,11 +516,16 @@ impl Session {
     }
 
     pub fn last_edit(&self) -> Option<SystemTime> {
-        self.activity.iter().rev().find(|a| matches!(a.kind, Kind::Edit { .. })).map(|a| a.time)
+        self.live().find(|a| matches!(a.kind, Kind::Edit { .. })).map(|a| a.time)
+    }
+
+    /// Newest first, without what earlier sessions left behind.
+    fn live(&self) -> impl Iterator<Item = &Activity> {
+        self.activity.iter().skip(self.live_from.saturating_sub(self.base)).rev()
     }
 
     pub fn recent_edits(&self, within: Duration) -> usize {
-        self.activity.iter().rev().take_while(|a| age(a.time) < within).filter(|a| matches!(a.kind, Kind::Edit { .. })).count()
+        self.live().take_while(|a| age(a.time) < within).filter(|a| matches!(a.kind, Kind::Edit { .. })).count()
     }
 
     /// True once, when edits have been arriving and then stop for a while.

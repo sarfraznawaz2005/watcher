@@ -9,6 +9,9 @@ pub enum Theme {
     Light,
 }
 
+/// Saved timelines may never take more than 1 GB, whatever the file says.
+pub const MAX_HISTORY_MB: u32 = 1000;
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -21,6 +24,12 @@ pub struct Settings {
     pub on_top: bool,
     pub alert_quiet: bool,
     pub editor: String,
+    /// Keep timelines after closing, and how much of them.
+    pub history: bool,
+    pub history_mb: u32,
+    pub history_days: u32,
+    /// Point out changes that deserve a second look.
+    pub warn_risky: bool,
     pub recents: Vec<String>,
     /// Whether the first-run question has been answered.
     pub asked_menu: bool,
@@ -37,7 +46,11 @@ impl Default for Settings {
             follow: true,
             on_top: false,
             alert_quiet: false,
-            editor: "code".into(),
+            editor: String::new(),
+            history: true,
+            history_mb: 250,
+            history_days: 30,
+            warn_risky: true,
             recents: vec![],
             asked_menu: false,
         }
@@ -67,8 +80,15 @@ impl Settings {
 
     /// None if the file is missing or can't be read right now.
     pub fn try_load() -> Option<Settings> {
-        let mut s: Settings = serde_json::from_slice(&std::fs::read(dir().join("settings.json")).ok()?).ok()?;
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(dir().join("settings.json")).ok()?).ok()?;
+        let old = json.get("history").is_none();
+        let mut s: Settings = serde_json::from_value(json).ok()?;
+        // Used to be filled in for everyone; now empty means "find one".
+        if old && s.editor == "code" {
+            s.editor.clear();
+        }
         s.font_size = s.font_size.clamp(8.0, 28.0);
+        s.history_mb = s.history_mb.clamp(10, MAX_HISTORY_MB);
         Some(s)
     }
 

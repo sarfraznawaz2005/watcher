@@ -1,8 +1,11 @@
-//! Compressed, in-memory history of file contents seen this session. Nothing is
-//! written to disk or to the repository.
+//! Compressed file contents behind the timeline: recent ones in memory, and
+//! older ones wherever `history` saved them.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Arc;
 
 pub const MAX_FILE: u64 = 32 << 20;
 const MAX_HISTORY: usize = 48 << 20;
@@ -13,12 +16,30 @@ struct Item {
     pinned: bool,
 }
 
+/// Where a version sits inside a saved log.
+pub struct Place {
+    pub file: Arc<Path>,
+    pub at: u64,
+    pub len: u32,
+}
+
+impl Place {
+    fn read(&self) -> Option<Vec<u8>> {
+        let mut f = std::fs::File::open(&self.file).ok()?;
+        f.seek(SeekFrom::Start(self.at)).ok()?;
+        let mut data = vec![0; self.len as usize];
+        f.read_exact(&mut data).ok()?;
+        Some(data)
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
     items: HashMap<u64, Item>,
     order: VecDeque<u64>,
     history: usize,
     pinned: usize,
+    disk: HashMap<u64, Place>,
 }
 
 pub fn hash(bytes: &[u8]) -> u64 {
@@ -71,7 +92,21 @@ impl Store {
     }
 
     pub fn get(&self, key: u64) -> Option<Vec<u8>> {
-        lz4_flex::block::decompress_size_prepended(&self.items.get(&key)?.data).ok()
+        let unpack = |d: &[u8]| lz4_flex::block::decompress_size_prepended(d).ok();
+        match self.items.get(&key) {
+            Some(i) => unpack(&i.data),
+            None => unpack(&self.disk.get(&key)?.read()?),
+        }
+    }
+
+    /// The compressed form, if it is still in memory.
+    pub fn packed(&self, key: u64) -> Option<&[u8]> {
+        self.items.get(&key).map(|i| i.data.as_slice())
+    }
+
+    /// Versions saved by earlier sessions.
+    pub fn on_disk(&mut self, places: HashMap<u64, Place>) {
+        self.disk = places;
     }
 }
 

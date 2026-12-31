@@ -182,7 +182,7 @@ pub fn commit_files(root: &Path, commit: &str) -> Result<Vec<Entry>, String> {
     run(root, &args).map(|b| parse_raw(&b))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Commit {
     pub oid: String,
     pub author: String,
@@ -231,6 +231,23 @@ pub fn all_files(root: &Path) -> Result<Vec<String>, String> {
     v.sort_unstable();
     v.dedup();
     Ok(v)
+}
+
+/// A stored version as git would write it to the working folder, with the line
+/// endings and filters this project uses.
+pub fn checked_out(root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, String> {
+    let out = run(root, &["cat-file", "--filters", &format!("--path={path}"), oid])?;
+    let raw = run(root, &["cat-file", "blob", oid])?;
+    if raw != out {
+        // The file may have been there with other line endings than git would
+        // pick today. Git remembers its size, and expects to see that again.
+        let index = text(root, &["ls-files", "-s", "--debug", "--", path]).unwrap_or_default();
+        let size = index.lines().find_map(|l| l.trim().strip_prefix("size: ")?.split_whitespace().next()?.parse::<usize>().ok());
+        if index.contains(oid) && size == Some(raw.len()) {
+            return Ok(raw);
+        }
+    }
+    Ok(out)
 }
 
 /// Lazily started `git cat-file --batch`. Drop it as soon as a batch is done.

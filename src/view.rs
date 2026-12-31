@@ -10,6 +10,7 @@ use eframe::egui::{self, Color32, CursorIcon, FontId, Key, Painter, Pos2, Rect, 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const RULER: f32 = 14.0;
@@ -21,6 +22,19 @@ struct Selection {
     from: usize,
     to: usize,
     new_side: bool,
+}
+
+/// Lines that contain a text, in each version. Does not depend on the layout.
+struct Found {
+    query: String,
+    old: Arc<Vec<u32>>,
+    new: Arc<Vec<u32>>,
+}
+
+/// What the user asked for from inside the diff.
+pub enum Ask {
+    Open(u32),
+    Note,
 }
 
 pub struct View {
@@ -49,6 +63,11 @@ pub struct View {
     /// Matching lines in the whole file, folded or not, as (old, new).
     hits: Vec<(u32, u32)>,
     hit: usize,
+    found: Option<Found>,
+    /// A search of large files, still going on, and whether to jump after it.
+    searching: Option<(String, bool, Receiver<Found>)>,
+    /// A dialog is open on top, so leave the keyboard and mouse to it.
+    pub covered: bool,
     /// The gap that find opened to show a match; closed again on moving on.
     peek: Option<u32>,
     /// Row to bring into view sideways once the layout is known.
@@ -84,6 +103,9 @@ impl View {
             find: String::new(),
             hits: vec![],
             hit: 0,
+            found: None,
+            searching: None,
+            covered: false,
             peek: None,
             aside: None,
             touched: None,
@@ -104,6 +126,7 @@ impl View {
         }
         let line = top.map(|t| diff::remap(&l.fresh, t));
         (self.old, self.new, self.hunks, self.error) = (l.old, l.new, l.hunks, l.error);
+        (self.found, self.searching) = (None, None);
         if !l.fresh.is_empty() {
             (self.fresh, self.fresh_at) = (l.fresh, Instant::now());
         }
@@ -280,23 +303,68 @@ impl View {
         }
     }
 
-    /// Finds every matching line, including folded ones. Keeps the current
-    /// match if it is still there.
+    /// Finds every matching line, including folded ones. Large files are searched
+    /// in the background; `poll` picks up the result.
     pub fn search(&mut self, jump: bool) {
-        let before = self.hits.get(self.hit).copied();
-        self.hits.clear();
-        self.hit = 0;
+        /// Quick enough to do while the user is typing.
+        const SMALL: usize = 1 << 20;
         if self.find.is_empty() {
-            self.peek = None;
+            (self.found, self.searching, self.peek) = (None, None, None);
+            self.hits.clear();
+            self.hit = 0;
             return;
         }
         let q = self.find.to_ascii_lowercase();
-        let has = |d: &Doc, l: u32| l != NONE && next_match(diff::clip(d.line(l)), &q, 0).is_some();
+        if self.found.as_ref().is_some_and(|f| f.query == q) {
+            self.searching = None;
+            self.place_hits(jump);
+        } else if self.old.text.len() + self.new.text.len() <= SMALL {
+            self.searching = None;
+            self.found = Some(scan(&self.old, &self.new, q));
+            self.place_hits(jump);
+        } else if let Some((_, j, _)) = self.searching.as_mut().filter(|s| s.0 == q) {
+            *j |= jump;
+        } else {
+            let (tx, rx) = channel();
+            let (old, new, text) = (self.old.clone(), self.new.clone(), q.clone());
+            std::thread::spawn(move || tx.send(scan(&old, &new, text)));
+            self.searching = Some((q, jump, rx));
+        }
+    }
+
+    /// Returns whether a search is still going on.
+    fn poll(&mut self) -> bool {
+        let Some((_, jump, rx)) = &self.searching else { return false };
+        let jump = *jump;
+        match rx.try_recv() {
+            Ok(f) => {
+                self.searching = None;
+                self.found = Some(f);
+                self.place_hits(jump);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => {
+                self.searching = None;
+                false
+            }
+        }
+    }
+
+    /// Puts the matching lines in the order they appear on screen. Keeps the
+    /// current match if it is still there.
+    fn place_hits(&mut self, jump: bool) {
+        let before = self.hits.get(self.hit).copied();
+        self.hits.clear();
+        self.hit = 0;
+        let Some(f) = &self.found else { return };
+        let has = |v: &[u32], l: u32| l != NONE && v.binary_search(&l).is_ok();
         for r in &self.rows {
             if r.kind == RowKind::Fold {
                 // Folded lines are the same on both sides.
-                self.hits.extend((0..r.extra).map(|k| (r.old + k, r.new + k)).filter(|(_, n)| has(&self.new, *n)));
-            } else if has(&self.new, r.new) || has(&self.old, r.old) {
+                let from = f.new.partition_point(|l| *l < r.new);
+                self.hits.extend(f.new[from..].iter().take_while(|l| **l < r.new + r.extra).map(|l| (r.old + (l - r.new), *l)));
+            } else if has(&f.new, r.new) || has(&f.old, r.old) {
                 self.hits.push((r.old, r.new));
             }
         }
@@ -319,6 +387,9 @@ impl View {
     }
 
     pub fn hit_label(&self) -> String {
+        if self.searching.is_some() {
+            return "Searching…".into();
+        }
         match (self.find.is_empty(), self.hits.len()) {
             (true, _) => String::new(),
             (_, 0) => "No matches".into(),
@@ -348,14 +419,35 @@ impl View {
         out
     }
 
+    /// The selected code with its first and last line, and whether it is from
+    /// before the change.
+    pub fn picked(&self) -> Option<(String, (u32, u32), bool)> {
+        let s = self.sel?;
+        let (a, b) = (s.from.min(s.to), s.from.max(s.to));
+        let rows = &self.rows[a.min(self.rows.len())..(b + 1).min(self.rows.len())];
+        let span = |f: &dyn Fn(&Row) -> u32| {
+            let l: Vec<u32> = rows.iter().filter(|r| r.kind != RowKind::Fold).map(f).filter(|l| *l != NONE).collect();
+            Some((*l.first()? + 1, *l.last()? + 1))
+        };
+        let (old, new) = (span(&|r| r.old), span(&|r| r.new));
+        let (lines, removed) = match (self.mode == Mode::Split && !s.new_side, new, old) {
+            (false, Some(n), _) => (n, false),
+            (_, _, Some(o)) => (o, true),
+            _ => return None,
+        };
+        Some((self.selected_text(s), lines, removed))
+    }
+
     /// Current line in the working copy, for opening an editor at the right place.
     pub fn line(&self) -> u32 {
         self.top_new_line().map_or(1, |l| l + 1)
     }
 
-    /// Returns a line number when the user asks to open it in their editor.
-    pub fn ui(&mut self, ui: &mut Ui, p: &Palette, font_size: f32) -> Option<u32> {
-        let mut open = None;
+    pub fn ui(&mut self, ui: &mut Ui, p: &Palette, font_size: f32) -> Option<Ask> {
+        let mut ask = None;
+        if self.poll() {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
         let area = ui.available_rect_before_wrap();
         ui.painter().rect_filled(area, 0.0, p.bg);
         let font = FontId::monospace(font_size);
@@ -397,8 +489,8 @@ impl View {
                 self.hscroll = if x <= room { 0.0 } else { x - text_w * 0.3 };
             }
         }
-        let typing = ui.ctx().memory(|m| m.focused().is_some());
-        let hovered = ui.rect_contains_pointer(area);
+        let typing = self.covered || ui.ctx().memory(|m| m.focused().is_some());
+        let hovered = !self.covered && ui.rect_contains_pointer(area);
         let mut by = 0.0f64;
         if hovered && !ui.input(|i| i.modifiers.ctrl) {
             let d = ui.input(|i| i.smooth_scroll_delta);
@@ -490,8 +582,13 @@ impl View {
                 copy = true;
                 ui.close();
             }
+            if ui.button("Add a note for the agent… (C)").clicked() {
+                ask = Some(Ask::Note);
+                ui.close();
+            }
             if ui.button("Open this line in editor").clicked() {
-                open = self.rows.get(self.menu_row..).and_then(|r| r.iter().find(|r| r.new != NONE)).map(|r| r.new + 1).or(Some(1));
+                let line = self.rows.get(self.menu_row..).and_then(|r| r.iter().find(|r| r.new != NONE)).map_or(1, |r| r.new + 1);
+                ask = Some(Ask::Open(line));
                 ui.close();
             }
         });
@@ -503,7 +600,7 @@ impl View {
         let painter = ui.painter().with_clip_rect(body);
         let flash = 1.0 - self.fresh_at.elapsed().as_secs_f32() / FLASH;
         if flash > 0.0 && !self.fresh.is_empty() {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            ui.ctx().request_repaint_after(Duration::from_millis(66));
         }
         let first = (self.scroll / lh) as usize;
         let last = (((self.scroll + self.height) / lh) as usize + 1).min(self.rows.len());
@@ -605,7 +702,7 @@ impl View {
         if hmax > 0.0 {
             self.hbar_ui(ui, p, body, hmax, text_w);
         }
-        open
+        ask
     }
 
     fn inline_for(&mut self, old: u32, new: u32) -> Rc<Inline> {
@@ -689,6 +786,13 @@ fn next_match(s: &str, q: &str, from: usize) -> Option<usize> {
         return None;
     }
     (from..=s.len() - q.len()).find(|&i| s[i].to_ascii_lowercase() == q[0] && s[i..i + q.len()].eq_ignore_ascii_case(q))
+}
+
+fn scan(old: &Arc<Doc>, new: &Arc<Doc>, query: String) -> Found {
+    let lines = |d: &Doc| (0..d.len()).filter(|l| next_match(diff::clip(d.line(*l)), &query, 0).is_some()).collect::<Vec<u32>>();
+    let n = Arc::new(lines(new));
+    let o = if Arc::ptr_eq(old, new) { n.clone() } else { Arc::new(lines(old)) };
+    Found { query, old: o, new: n }
 }
 
 pub fn group(n: u32) -> String {
@@ -843,6 +947,40 @@ mod tests {
             v.configure(m, 3);
         }
         assert_eq!(v.hit_label(), "1 line");
+    }
+
+    #[test]
+    fn large_files_are_searched_in_the_background() {
+        let old: String = (0..200_000).map(|i| format!("line {i}\n")).collect();
+        let new = old.replace("line 150000\n", "changed\n");
+        let mut v = View::new(loaded(&old, &new, &new), Mode::Split, 3, false);
+        for q in ["l", "line 1999", "line 19999"] {
+            v.find = q.into();
+            let t = Instant::now();
+            v.search(true);
+            assert!(t.elapsed() < Duration::from_millis(8), "typing must not wait: {:?}", t.elapsed());
+        }
+        assert_eq!(v.hit_label(), "Searching…");
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.poll() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(v.hit_label(), "1 of 11 lines", "only the last text typed counts");
+        assert!(v.rows.iter().any(|r| r.new == 19999 && r.kind == RowKind::Same), "and its match was unfolded");
+        // Another layout needs no new search.
+        v.configure(Mode::File, 3);
+        assert_eq!(v.hit_label(), "1 of 11 lines");
+    }
+
+    #[test]
+    fn picks_lines_for_a_note() {
+        let mut v = View::new(loaded("a\nb\nc\n", "a\nB\nc\nd\n", ""), Mode::Split, 3, false);
+        v.sel = Some(Selection { from: 3, to: 1, new_side: true });
+        assert_eq!(v.picked().unwrap(), ("B\nc\nd\n".into(), (2, 4), false));
+        v.sel = Some(Selection { from: 1, to: 1, new_side: false });
+        assert_eq!(v.picked().unwrap(), ("b\n".into(), (2, 2), true));
+        v.sel = None;
+        assert!(v.picked().is_none());
     }
 
     #[test]

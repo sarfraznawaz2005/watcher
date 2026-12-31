@@ -19,9 +19,9 @@ const IDEAS: &[(&str, &[(&str, &str)])] = &[
             ("2  Start clean", "Commit your own work first, or choose “Set checkpoint now” in the menu at the top right. Either way you will see only what the agent does."),
             ("3  Follow", "Turn on Follow, then give the agent its task."),
             ("4  Watch", "Files open by themselves as they are edited. Click any file to read it in peace, and press F to catch up again."),
-            ("5  Review", "When the edits stop, go through the files with a blue dot. Use ↓ for the next file and N for the next change."),
-            ("6  Look closer", "If something looks odd, “Step through edits” shows how that file got there."),
-            ("7  Finish", "Commit if you are happy, or ask the agent for a fix. Set a new checkpoint before the next task."),
+            ("5  Review", "When the edits stop, go through the files. Press N for the next change, and R to mark a file as reviewed and go to the next."),
+            ("6  Ask for fixes", "Select lines and press C to write a note. When you are done, copy all notes from the top bar and paste them to the agent."),
+            ("7  Finish", "Commit if you are happy. Set a new checkpoint before the next task."),
         ],
     ),
     (
@@ -39,6 +39,16 @@ const IDEAS: &[(&str, &[(&str, &str)])] = &[
             ("Follow", "Watch work live. Jumps to each file as it is edited. Picking a file yourself pauses it, so you are never pulled away. Press F to resume."),
             ("Step through edits", "Replay work that already happened. Shows one edit at a time and only what that edit changed. ‹ › stay within one file, ↑ ↓ go through all edits."),
             ("Unseen", "A file that changed since you last looked at it. Click the line that counts the files to mark them all as seen."),
+        ],
+    ),
+    (
+        "Working with your agent",
+        &[
+            ("Notes", "Select lines and press C, or right-click them. Notes are collected with their file, line numbers and code, and copied as one message."),
+            ("AI review", "“Copy these changes for an AI review”, in the menu at the top right, copies all changes as a prompt. Paste it into any AI tool for a second opinion."),
+            ("Reviewed", "A green tick on files you have checked (R). It goes away by itself if the file is edited again."),
+            ("Warnings", "An amber triangle marks changes worth a second look: tests removed or turned off, large deletions, files that may hold passwords, and secret keys in the code."),
+            ("Restore", "While stepping through edits, “Restore” puts the file back to that point. “Undo all changes” is in the ⋯ menu. What you replace stays in the timeline."),
         ],
     ),
     (
@@ -61,8 +71,9 @@ const IDEAS: &[(&str, &[(&str, &str)])] = &[
         "Good to know",
         &[
             ("Any tool works", "Watch looks at the files themselves, so edits by any agent, editor or person appear. A tool’s name in the top bar means it is running in this project, not that it made a certain edit."),
-            ("Only while open", "The timeline is kept in memory while Watch is open and is cleared when you close it."),
-            ("Read only", "Watch never changes your project."),
+            ("After closing", "The timeline is saved on this PC and is there next time. Settings has its size limit, age limit and an off switch. Edits made while Watch is closed show in Changes, but not one by one."),
+            ("Your files", "Watch only changes a file when you ask it to restore one, and asks you first."),
+            ("Several projects", "Each project opens in its own window."),
         ],
     ),
     (
@@ -72,6 +83,8 @@ const IDEAS: &[(&str, &[(&str, &str)])] = &[
             ("↑ ↓", "Previous or next file, or edit"),
             ("N  P", "Next or previous change in the file"),
             ("1  2  3", "Split, Unified, Full file"),
+            ("R", "Mark as reviewed, then next file"),
+            ("C", "Note for the agent about the selected lines"),
             ("W", "Ignore whitespace"),
             ("Ctrl+F", "Find in this file"),
             ("Ctrl + −", "Code size (Ctrl+0 resets it)"),
@@ -199,6 +212,12 @@ fn colours(ui: &mut Ui, p: &Palette) {
         ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(4.0, 0.0), vec2(3.0, 18.0)), 1.5, p.accent);
         ui.painter().text(pos2(r.min.x + 20.0, r.center().y), Align2::LEFT_CENTER, "Just saved", theme::bold(13.0), p.text);
     });
+    for (glyph, c, name, text) in [("\u{E73E}", p.add, "Reviewed", "You marked this version of the file as reviewed."), ("\u{E7BA}", p.warn, "Warning", "Worth a second look. Point at the file to see why.")] {
+        entry(ui, p, LEFT, text, |ui, r| {
+            ui.painter().text(pos2(r.min.x + 6.0, r.center().y), Align2::CENTER_CENTER, glyph, theme::icon(12.0), c);
+            ui.painter().text(pos2(r.min.x + 20.0, r.center().y), Align2::LEFT_CENTER, name, theme::bold(13.0), p.text);
+        });
+    }
     entry(ui, p, LEFT, "Lines added and removed.", |ui, r| {
         let e = ui.painter().text(pos2(r.min.x, r.center().y), Align2::LEFT_CENTER, "+12", FontId::proportional(12.5), p.add);
         ui.painter().text(pos2(e.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, "−3", FontId::proportional(12.5), p.del);
