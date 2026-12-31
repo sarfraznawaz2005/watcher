@@ -62,6 +62,8 @@ pub struct App {
     saved: Settings,
     session: Option<Session>,
     problem: Option<(String, String)>,
+    /// A project git does not trust yet: what was opened, and the folder to trust.
+    untrusted: Option<(PathBuf, String)>,
     show_settings: bool,
     show_help: bool,
     help_page: help::Page,
@@ -168,6 +170,7 @@ impl App {
             st,
             session: None,
             problem: None,
+            untrusted: None,
             show_settings: false,
             show_help: false,
             help_page: help::Page::default(),
@@ -225,6 +228,12 @@ impl App {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => self.say(format!("Couldn’t open another window: {e}"), true),
                 Err(e) if e.contains("not a git repository") => self.say(format!("“{name}” isn’t a git project, so there is nothing to compare its changes with."), true),
+                // The new window explains it and offers to trust the project.
+                Err(e) if git::untrusted(&e).is_some() => {
+                    if let Err(e) = shell::new_window(path) {
+                        self.say(format!("Couldn’t open another window: {e}"), true);
+                    }
+                }
                 Err(e) => self.say(format!("Can’t open “{name}”: {e}"), true),
             }
             return;
@@ -267,6 +276,7 @@ impl App {
     fn show(&mut self, ctx: &Context, repo: Result<git::Repo, String>, path: &Path) {
         self.project = repo.as_ref().ok().map(|r| windows::key(&r.root));
         windows::mark(self.hwnd, self.project.as_deref());
+        self.untrusted = None;
         match repo {
             Ok(repo) => {
                 self.st.remember(&repo.root.display().to_string());
@@ -282,6 +292,10 @@ impl App {
                     (format!("“{name}” isn’t a git project"), "Watch shows changes by comparing against git. Run “git init” in that folder first, or open a different one.".into())
                 } else if !path.exists() {
                     (format!("“{name}” can’t be found"), format!("{} may have been moved or deleted.", path.display()))
+                } else if let Some(dir) = git::untrusted(&e) {
+                    let text = format!("Git does not open it until you trust it. This is common after moving to a new PC or reinstalling Windows.\n\n{dir}\n\nTrust it only if you know where it came from: a project’s own git settings can start programs.");
+                    self.untrusted = Some((path.to_path_buf(), dir));
+                    (format!("“{name}” belongs to another Windows account"), text)
                 } else {
                     (format!("Can’t open “{name}”"), e)
                 });
@@ -412,7 +426,7 @@ impl eframe::App for App {
         if self.stale.swap(false, Ordering::Relaxed) {
             self.sync_settings(ctx);
         }
-        self.fade.set(self.hwnd, self.st.fade, self.st.fade_percent);
+        self.fade.set(self.hwnd, self.st.fade, self.st.fade_percent, self.draft.is_some());
         let mut title = "Watch".to_string();
         if let Some(s) = &mut self.session {
             s.pump(&self.st);
@@ -1410,6 +1424,7 @@ impl App {
     fn start_page(&mut self, ui: &mut Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let mut open = None;
+        let mut failed = None;
         let frame = Frame::new().fill(p.bg);
         egui::CentralPanel::no_frame().frame(frame).show(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -1423,8 +1438,22 @@ impl App {
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(text).color(p.dim)).wrap());
                 ui.add_space(16.0);
-                let label = RichText::new("Open folder…").color(if ctx.theme() == egui::Theme::Dark { p.bg } else { egui::Color32::WHITE });
-                if ui.add(egui::Button::new(label).fill(p.accent).min_size(vec2(150.0, 34.0))).clicked() {
+                let on_accent = if ctx.theme() == egui::Theme::Dark { p.bg } else { egui::Color32::WHITE };
+                let main = |text: &str| egui::Button::new(RichText::new(text).color(on_accent)).fill(p.accent).min_size(vec2(150.0, 34.0));
+                let pick = if let Some((path, dir)) = &self.untrusted {
+                    let tip = format!("Adds this folder to the ones git trusts:\ngit config --global --add safe.directory {dir}");
+                    if ui.add(main("Trust this project")).on_hover_text(tip).clicked() {
+                        match git::trust(dir) {
+                            Ok(()) => open = Some(path.clone()),
+                            Err(e) => failed = Some(format!("Git could not save this: {e}")),
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.add(egui::Button::new("Open another folder…"))
+                } else {
+                    ui.add(main("Open folder…"))
+                };
+                if pick.clicked() {
                     self.pick_folder(&ctx);
                 }
                 ui.add_space(8.0);
@@ -1455,6 +1484,9 @@ impl App {
                 }
             });
         });
+        if let Some(e) = failed {
+            self.say(e, true);
+        }
         if let Some(o) = open {
             self.open(&ctx, &o);
         }
@@ -1634,12 +1666,12 @@ impl App {
                 ui.label(RichText::new(e).color(p.del));
             }
             checkbox(ui, p, &mut self.st.on_top, "Keep window on top");
-            checkbox(ui, p, &mut self.st.fade, "See-through while you use another app");
+            checkbox(ui, p, &mut self.st.fade, "See-through while the mouse is somewhere else");
             if self.st.fade {
                 line(ui, "Transparency", &mut |ui| {
                     ui.add(egui::Slider::new(&mut self.st.fade_percent, crate::fade::MIN..=crate::fade::MAX).step_by(5.0).suffix("%"));
                 });
-                ui.add(egui::Label::new(RichText::new("Move the mouse over Watch, or click it, and it is solid again. Goes well with “Keep window on top”.").small().color(p.dim)).wrap());
+                ui.add(egui::Label::new(RichText::new("Move the mouse over Watch and it is solid again. Goes well with “Keep window on top”.").small().color(p.dim)).wrap());
             }
             checkbox(ui, p, &mut self.st.warn_risky, "Warn about risky changes, such as deleted tests");
             checkbox(ui, p, &mut self.st.alert_quiet, "Flash the taskbar when edits stop for 45 seconds");

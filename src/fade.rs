@@ -1,15 +1,15 @@
-//! Makes the window see-through while another app is in use. Mouse over it, or
-//! focus, makes it solid at once.
+//! Makes the window see-through while the mouse is somewhere else. Mouse over it
+//! makes it solid at once.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::Thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, LWA_ALPHA,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED, WindowFromPoint,
+    GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsIconic, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED, WindowFromPoint,
 };
 
 const SOLID: u8 = 255;
@@ -28,19 +28,22 @@ fn alpha(on: bool, percent: u32) -> u8 {
 #[derive(Default)]
 pub struct Fade {
     away: Arc<AtomicU8>,
+    typing: Arc<AtomicBool>,
     thread: Option<Thread>,
 }
 
 impl Fade {
-    pub fn set(&mut self, hwnd: HWND, on: bool, percent: u32) {
+    /// `typing`: stay solid while the window has the focus, wherever the mouse is.
+    pub fn set(&mut self, hwnd: HWND, on: bool, percent: u32, typing: bool) {
+        self.typing.store(typing, Ordering::Relaxed);
         let a = alpha(on, percent);
         if self.thread.is_none() {
             if !on || hwnd.is_null() {
                 return;
             }
             self.away.store(a, Ordering::Relaxed);
-            let (away, hwnd) = (self.away.clone(), hwnd as usize);
-            self.thread = std::thread::Builder::new().name("fade".into()).spawn(move || run(hwnd as HWND, &away)).ok().map(|t| t.thread().clone());
+            let (away, typing, hwnd) = (self.away.clone(), self.typing.clone(), hwnd as usize);
+            self.thread = std::thread::Builder::new().name("fade".into()).spawn(move || run(hwnd as HWND, &away, &typing)).ok().map(|t| t.thread().clone());
         } else if self.away.swap(a, Ordering::Relaxed) != a
             && let Some(t) = &self.thread
         {
@@ -49,7 +52,7 @@ impl Fade {
     }
 }
 
-fn run(hwnd: HWND, away: &AtomicU8) {
+fn run(hwnd: HWND, away: &AtomicU8, typing: &AtomicBool) {
     let mut now = None;
     loop {
         let a = away.load(Ordering::Relaxed);
@@ -63,7 +66,7 @@ fn run(hwnd: HWND, away: &AtomicU8) {
         }
         // SAFETY: a plain query; a stale handle gives 0.
         if unsafe { IsIconic(hwnd) } == 0 {
-            let want = if in_use(hwnd) { SOLID } else { a };
+            let want = if in_use(hwnd, typing.load(Ordering::Relaxed)) { SOLID } else { a };
             // The window library drops the style when it changes its own.
             if now != Some(want) || !layered(hwnd) {
                 apply(hwnd, want);
@@ -74,18 +77,23 @@ fn run(hwnd: HWND, away: &AtomicU8) {
     }
 }
 
-/// One of our windows (also a file dialog) has the focus, or the mouse is over
-/// a visible part of this one.
-fn in_use(hwnd: HWND) -> bool {
-    // SAFETY: plain queries; null handles are allowed or checked.
+/// The mouse is over a visible part of the window, or busy with it: selecting
+/// text, or moving or resizing it, can take the mouse outside.
+fn in_use(hwnd: HWND, typing: bool) -> bool {
+    // SAFETY: plain queries; null handles are allowed or checked, and the
+    // structure has its size filled in.
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
-        if pid == std::process::id() {
+        let mut at = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut at) != 0 && GetAncestor(WindowFromPoint(at), GA_ROOT) == hwnd {
             return true;
         }
-        let mut at = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut at) != 0 && GetAncestor(WindowFromPoint(at), GA_ROOT) == hwnd
+        if typing && GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        let thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        thread != 0 && GetGUIThreadInfo(thread, &mut info) != 0 && (info.hwndCapture == hwnd || info.flags & GUI_INMOVESIZE != 0)
     }
 }
 

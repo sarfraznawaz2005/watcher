@@ -16,7 +16,8 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 fn command(root: &Path) -> Command {
     let mut c = Command::new("git");
     c.arg("--no-optional-locks").args(["-c", "core.quotepath=false", "-c", "color.ui=false"]).arg("-C").arg(root);
-    c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    // We look for certain messages, so they have to be in English.
+    c.env("GIT_TERMINAL_PROMPT", "0").env("LANGUAGE", "en").stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
     // Inherited from a git hook or an agent, these would redirect us elsewhere.
     for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_EXTERNAL_DIFF"] {
         c.env_remove(v);
@@ -53,6 +54,22 @@ pub fn open(path: &Path) -> Result<Repo, String> {
         (Some(r), Some(g)) => Ok(Repo { root: native(r), git_dir: native(g) }),
         _ => Err("This repository has no working folder to watch.".into()),
     }
+}
+
+/// Git refuses a repository that belongs to another Windows account until its
+/// folder is listed as safe. Gives the folder to list, as git names it.
+pub fn untrusted(error: &str) -> Option<String> {
+    if !error.contains("dubious ownership") {
+        return None;
+    }
+    let dir = error.lines().rev().find_map(|l| l.trim().strip_prefix("git config --global --add safe.directory "))?.trim();
+    // Quoted for a shell when it has spaces or the like.
+    let dir = dir.strip_prefix('\'').and_then(|d| d.strip_suffix('\'')).map_or_else(|| dir.to_string(), |d| d.replace(r"'\''", "'"));
+    (!dir.is_empty() && dir != "*").then_some(dir)
+}
+
+pub fn trust(dir: &str) -> Result<(), String> {
+    run(&std::env::temp_dir(), &["config", "--global", "--add", "safe.directory", dir]).map(|_| ())
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -308,6 +325,15 @@ impl Drop for Blobs<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_folder_to_trust() {
+        let e = |d: &str| format!("fatal: detected dubious ownership in repository at 'D:/x'\n'D:/x' is owned by:\n\tA\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory {d}");
+        assert_eq!(untrusted(&e("D:/work/shop")).as_deref(), Some("D:/work/shop"));
+        assert_eq!(untrusted(&e("'D:/my work/it'\\''s'")).as_deref(), Some("D:/my work/it's"));
+        assert_eq!(untrusted(&e("'*'")), None);
+        assert_eq!(untrusted("fatal: not a git repository (or any of the parent directories): .git"), None);
+    }
 
     #[test]
     fn status_v2() {

@@ -174,6 +174,9 @@ Settings and timelines are in `%APPDATA%\Watch`, as ordinary files that are not 
 **Why does it say "Last edit 2m ago" while my agent is working?**
 Watch sees saved files. It can't see an agent thinking, running tests or building.
 
+**It says my project “belongs to another Windows account”. Why?**
+Git does not open projects that were created by another account, for example before you changed PCs. If the project is yours, click **Trust this project** and it opens.
+
 **How do I remove it?**
 Turn off the right-click menu item in Settings, then delete `Watch.exe` and the folder `%APPDATA%\Watch`.
 

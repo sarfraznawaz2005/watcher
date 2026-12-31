@@ -22,7 +22,7 @@ pub struct Settings {
     pub ignore_ws: bool,
     pub follow: bool,
     pub on_top: bool,
-    /// See-through while another app is in use, and how much, in percent.
+    /// See-through while the mouse is somewhere else, and how much, in percent.
     pub fade: bool,
     pub fade_percent: u32,
     pub alert_quiet: bool,
