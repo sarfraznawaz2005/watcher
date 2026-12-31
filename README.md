@@ -64,6 +64,72 @@ You need 64-bit Windows 10 or 11 and [Git for Windows](https://git-scm.com/downl
 
 Press `F1` in Watch for help and the meaning of every colour and dot.
 
+### Open Watch by itself with Claude Code
+
+Watch can open on its own as soon as Claude Code changes code in a git project. It stays closed for questions, commits and changes to documents. This uses a [hook](https://code.claude.com/docs/en/hooks), a small script that Claude Code runs for you.
+
+First turn on **Watch Changes** in the right-click menu (Watch asks on first start, or see Settings), because the script finds Watch through it. Then let Claude Code do the rest. Paste this:
+
+```text
+Set up a user-level hook that opens my Watch app when you change code.
+
+1. Download https://raw.githubusercontent.com/sarfraznawaz2005/watcher/main/integrations/claude-code/open-watch.ps1
+   to .claude/hooks/open-watch.ps1 in my home folder. Read it and tell me in short what it does.
+2. In .claude/settings.json in my home folder, set "bashEditDiffEnabled" to true and add two hooks.
+   Keep all my other settings and hooks:
+   - PreToolUse, matcher "Edit|Write|NotebookEdit"
+   - PostToolUse, matcher "Bash"
+   Both are of type "command", with "async": true and "timeout": 10, and run:
+   powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME/.claude/hooks/open-watch.ps1"
+3. Check that settings.json is still valid JSON, and tell me to restart Claude Code.
+```
+
+<details>
+<summary><b>Or set it up by hand</b></summary>
+
+1. Save [`open-watch.ps1`](integrations/claude-code/open-watch.ps1) as `%USERPROFILE%\.claude\hooks\open-watch.ps1`.
+2. Add this to `%USERPROFILE%\.claude\settings.json`. If you already have `hooks`, add these entries to them.
+
+   ```json
+   {
+     "bashEditDiffEnabled": true,
+     "hooks": {
+       "PreToolUse": [
+         {
+           "matcher": "Edit|Write|NotebookEdit",
+           "hooks": [
+             {
+               "type": "command",
+               "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.claude/hooks/open-watch.ps1\"",
+               "timeout": 10,
+               "async": true
+             }
+           ]
+         }
+       ],
+       "PostToolUse": [
+         {
+           "matcher": "Bash",
+           "hooks": [
+             {
+               "type": "command",
+               "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.claude/hooks/open-watch.ps1\"",
+               "timeout": 10,
+               "async": true
+             }
+           ]
+         }
+       ]
+     }
+   }
+   ```
+
+3. Restart Claude Code.
+
+</details>
+
+Watch opens a moment after the first edit, and Claude does not wait for it. That edit is in **Changes**, but may not be a step of its own in the timeline. If you close Watch, it stays closed until your next request that changes code. To remove the hook, delete the two entries and the script.
+
 ### More it can do
 
 - Compare with your last commit, with a checkpoint (even after the agent commits), or with the branch you started from.
