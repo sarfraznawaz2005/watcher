@@ -70,6 +70,7 @@ Press `F1` in Watch for help and the meaning of every colour and dot.
 - View changes side by side, in one column, or in the whole file, with the exact words highlighted.
 - Copy all changes as a prompt, to get a second opinion from another AI. Files that may hold passwords are left out.
 - Watch several projects at once, each in its own window that remembers its place.
+- Keep it on top of your other windows, and see-through until you move the mouse over it (in Settings).
 - Look inside recent commits, and read any file in the project.
 
 <details>
@@ -135,7 +136,7 @@ The program is then `target\release\watch.exe`. `build.bat` runs the tests and m
 | `loader.rs`, `diff.rs`, `syntax.rs` | Loads and compares files in the background; syntax colours |
 | `view.rs` | Draws the diff, and only the rows you can see |
 | `session.rs`, `app.rs`, `widgets.rs`, `theme.rs`, `help.rs` | Project state and the interface |
-| `placement.rs`, `windows.rs` | Window positions, and one window per project |
+| `placement.rs`, `windows.rs`, `fade.rs` | Window positions, one window per project, and the see-through window |
 | `agents.rs`, `shell.rs` | Finds running agents; Explorer menu and editors |
 
 </details>

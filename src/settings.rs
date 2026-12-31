@@ -22,6 +22,9 @@ pub struct Settings {
     pub ignore_ws: bool,
     pub follow: bool,
     pub on_top: bool,
+    /// See-through while another app is in use, and how much, in percent.
+    pub fade: bool,
+    pub fade_percent: u32,
     pub alert_quiet: bool,
     pub editor: String,
     /// Keep timelines after closing, and how much of them.
@@ -45,6 +48,8 @@ impl Default for Settings {
             ignore_ws: false,
             follow: true,
             on_top: false,
+            fade: false,
+            fade_percent: 30,
             alert_quiet: false,
             editor: String::new(),
             history: true,
@@ -89,6 +94,7 @@ impl Settings {
         }
         s.font_size = s.font_size.clamp(8.0, 28.0);
         s.history_mb = s.history_mb.clamp(10, MAX_HISTORY_MB);
+        s.fade_percent = s.fade_percent.clamp(crate::fade::MIN, crate::fade::MAX);
         Some(s)
     }
 

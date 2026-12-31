@@ -4,6 +4,7 @@ mod agents;
 mod app;
 mod diff;
 mod engine;
+mod fade;
 mod git;
 mod help;
 mod history;

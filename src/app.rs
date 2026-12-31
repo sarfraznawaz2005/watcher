@@ -73,6 +73,7 @@ pub struct App {
     focus_find: bool,
     title: String,
     hwnd: HWND,
+    fade: crate::fade::Fade,
     /// Key of the open project.
     project: Option<String>,
     placement: Placement,
@@ -177,6 +178,7 @@ impl App {
             focus_find: false,
             title: String::new(),
             hwnd,
+            fade: Default::default(),
             project,
             placement,
             moved: None,
@@ -410,6 +412,7 @@ impl eframe::App for App {
         if self.stale.swap(false, Ordering::Relaxed) {
             self.sync_settings(ctx);
         }
+        self.fade.set(self.hwnd, self.st.fade, self.st.fade_percent);
         let mut title = "Watch".to_string();
         if let Some(s) = &mut self.session {
             s.pump(&self.st);
@@ -1631,6 +1634,13 @@ impl App {
                 ui.label(RichText::new(e).color(p.del));
             }
             checkbox(ui, p, &mut self.st.on_top, "Keep window on top");
+            checkbox(ui, p, &mut self.st.fade, "See-through while you use another app");
+            if self.st.fade {
+                line(ui, "Transparency", &mut |ui| {
+                    ui.add(egui::Slider::new(&mut self.st.fade_percent, crate::fade::MIN..=crate::fade::MAX).step_by(5.0).suffix("%"));
+                });
+                ui.add(egui::Label::new(RichText::new("Move the mouse over Watch, or click it, and it is solid again. Goes well with “Keep window on top”.").small().color(p.dim)).wrap());
+            }
             checkbox(ui, p, &mut self.st.warn_risky, "Warn about risky changes, such as deleted tests");
             checkbox(ui, p, &mut self.st.alert_quiet, "Flash the taskbar when edits stop for 45 seconds");
             ui.separator();

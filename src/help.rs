@@ -72,6 +72,7 @@ const IDEAS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Any tool works", "Watch looks at the files themselves, so edits by any agent, editor or person appear. A tool’s name in the top bar means it is running in this project, not that it made a certain edit."),
             ("After closing", "The timeline is saved on this PC and is there next time. Settings has its size limit, age limit and an off switch. Edits made while Watch is closed show in Changes, but not one by one."),
+            ("See-through window", "Settings can make Watch see-through while you use another app. It is solid again as soon as the mouse is over it."),
             ("Your files", "Watch only changes a file when you ask it to restore one, and asks you first."),
             ("Several projects", "Each project opens in its own window."),
         ],
