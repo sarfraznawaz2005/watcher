@@ -1,3 +1,21 @@
-/target
-/Watch.exe
-/Watch-old.exe
+# Build output
+/target/
+/dist/
+*.exe
+*.pdb
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Secrets never belong here
+.env
+.env.*
+
+# Editors, tools and Windows
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+Desktop.ini

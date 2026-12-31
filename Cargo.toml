@@ -2,6 +2,10 @@
 name = "watch"
 version = "0.2.0"
 edition = "2024"
+description = "See what AI agents change in your code, live"
+license = "MIT"
+repository = "https://github.com/sarfraznawaz2005/watcher"
+publish = false
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "glow"] }
