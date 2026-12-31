@@ -42,7 +42,7 @@ struct Pending {
     prev: Option<Content>,
 }
 
-/// The latest edit that follow mode still has to show.
+/// An edited file that follow mode still has to show.
 struct Follow {
     path: String,
     before: Content,
@@ -94,8 +94,11 @@ pub struct Session {
     /// The selected file has left the change list; its last diff stays up.
     pub settled: bool,
     pub follow: bool,
-    follow_to: Option<Follow>,
+    /// Agents often save several files at once; each gets its turn.
+    queue: VecDeque<Follow>,
     followed: Instant,
+    /// When the file on screen left the list.
+    left: Option<Instant>,
     seen: HashMap<String, u64>,
     pending: Option<Pending>,
     next_id: u64,
@@ -154,7 +157,8 @@ impl Session {
             view: None,
             settled: false,
             follow: st.follow,
-            follow_to: None,
+            queue: VecDeque::new(),
+            left: None,
             followed: Instant::now() - Duration::from_secs(60),
             seen: HashMap::new(),
             pending: None,
@@ -239,6 +243,7 @@ impl Session {
             }
             self.saved = self.state.clone();
         }
+        self.move_on();
         self.run_follow();
     }
 
@@ -247,8 +252,17 @@ impl Session {
         for a in &list {
             if let Kind::Edit { path, before, status, .. } = &a.kind {
                 self.alerted = false;
-                if *status != 'D' {
-                    self.follow_to = Some(Follow::new(path, before, *status));
+                if *status == 'D' {
+                    self.queue.retain(|f| f.path != *path);
+                } else if let Some(f) = self.queue.iter_mut().find(|f| f.path == *path) {
+                    // Keeps its turn, and shows everything since its first edit.
+                    f.listed = false;
+                } else {
+                    self.queue.push_back(Follow::new(path, before, *status));
+                    // Far behind, only the newest matter. The rest stay unseen.
+                    if self.queue.len() > 8 {
+                        self.queue.pop_front();
+                    }
                 }
             }
         }
@@ -269,9 +283,7 @@ impl Session {
         if !matches!(b.kind, Kind::Edit { status: 'A', .. }) || age(b.time) > Duration::from_secs(3) {
             return false;
         }
-        if self.follow_to.as_ref().is_some_and(|f| f.path == *path) {
-            self.follow_to = None;
-        }
+        self.queue.retain(|f| f.path != *path);
         self.activity.remove(i);
         self.live_from = self.live_from.min(self.base + self.activity.len());
         if let Some(Sel::Edit(e)) = &mut self.sel
@@ -290,9 +302,7 @@ impl Session {
         }
         self.files = files;
         self.ready = true;
-        if let Some(f) = &mut self.follow_to {
-            f.listed = true;
-        }
+        self.queue.iter_mut().for_each(|f| f.listed = true);
         match self.sel.clone() {
             None => {
                 if let Some(f) = self.files.first() {
@@ -304,13 +314,17 @@ impl Session {
                 Some(f) => {
                     let changed = self.shown.as_ref().is_none_or(|s| (s.version, &s.base, &s.target) != (f.version, &f.base, &f.target));
                     self.settled = false;
+                    self.left = None;
                     self.shown = Some(f.clone());
                     if changed {
                         let jump = self.follow && !self.reading();
                         self.reload(jump);
                     }
                 }
-                None => self.settled = true,
+                None => {
+                    self.settled = true;
+                    self.left.get_or_insert_with(Instant::now);
+                }
             },
             Some(Sel::Browse(_)) => self.reload(false),
             Some(Sel::Edit(_)) => {}
@@ -321,6 +335,40 @@ impl Session {
         }
     }
 
+    /// A file that was committed or reverted has nothing left to show. Waits a
+    /// moment, as tools sometimes put a file back only to change it again.
+    fn move_on(&mut self) {
+        if self.left.is_none_or(|t| t.elapsed() < Duration::from_millis(1500)) || self.reading() {
+            return;
+        }
+        self.left = None;
+        if self.settled && matches!(self.sel, Some(Sel::Change(_))) {
+            self.first_change();
+        }
+    }
+
+    /// Shows the newest change, or nothing when there is none.
+    fn first_change(&mut self) {
+        match self.files.first().map(|f| f.path.clone()) {
+            Some(p) => self.select(Sel::Change(p)),
+            None => {
+                (self.sel, self.view, self.shown, self.pending) = (None, None, None, None);
+                self.settled = false;
+            }
+        }
+    }
+
+    /// The Changes tab shows changes, not whatever another tab had open.
+    pub fn show_changes(&mut self) {
+        if !matches!(self.sel, Some(Sel::Change(_))) {
+            self.first_change();
+        }
+    }
+
+    pub fn last_commit(&self) -> Option<&Commit> {
+        self.live().find_map(|a| if let Kind::Commit(c) = &a.kind { Some(c) } else { None })
+    }
+
     /// The user scrolled moments ago, so don't move things under them.
     fn reading(&self) -> bool {
         self.view.as_ref().and_then(|v| v.touched).is_some_and(|t| t.elapsed() < Duration::from_secs(6))
@@ -328,17 +376,20 @@ impl Session {
 
     fn run_follow(&mut self) {
         let live = self.follow && !matches!(self.source, Source::Commit(_));
-        if !live || self.reading() || self.pending.is_some() || self.followed.elapsed() < Duration::from_millis(1200) {
+        if !live || self.reading() || self.pending.is_some() {
             return;
         }
         let wait = |f: &Follow| {
             let t = f.since.elapsed();
             t < Duration::from_millis(if f.created { 450 } else { 0 }) || (!f.listed && t < Duration::from_secs(2))
         };
-        if self.follow_to.as_ref().is_none_or(wait) {
+        // Long enough to take in a change, but quicker when many are waiting.
+        let stay = Duration::from_millis(if self.queue.len() > 3 { 1500 } else { 2500 });
+        if self.followed.elapsed() < stay || self.queue.front().is_none_or(wait) {
             return;
         }
-        let Some(Follow { path, before, .. }) = self.follow_to.take() else { return };
+        let Some(Follow { path, before, .. }) = self.queue.pop_front() else { return };
+        // Committed or undone before its turn came.
         let Some(f) = self.files.iter().find(|f| f.path == path).cloned() else { return };
         self.followed = Instant::now();
         if self.sel == Some(Sel::Change(path.clone())) {
@@ -348,13 +399,19 @@ impl Session {
         self.seen.insert(path, f.version);
         self.shown = Some(f);
         self.settled = false;
+        self.left = None;
         self.scroll_list = true;
         self.request(false, true, Some(before));
     }
 
-    /// True while a follow jump is waiting for its moment.
-    pub fn follow_pending(&self) -> bool {
-        self.follow && self.follow_to.is_some()
+    /// How many edited files follow mode still has to show.
+    pub fn waiting(&self) -> usize {
+        if self.follow { self.queue.len() } else { 0 }
+    }
+
+    /// True while something is going to happen without any new message.
+    pub fn busy(&self) -> bool {
+        self.waiting() > 0 || self.left.is_some()
     }
 
     pub fn unseen(&self, f: &FileEntry) -> bool {
@@ -419,6 +476,7 @@ impl Session {
         }
         self.sel = Some(sel);
         self.settled = false;
+        self.left = None;
         self.scroll_list = true;
         self.request(false, false, None);
     }
@@ -443,7 +501,7 @@ impl Session {
                 Kind::Edit { path, before, status, .. } if *status != 'D' => Some(Follow { listed: true, ..Follow::new(path, before, 'M') }),
                 _ => None,
             });
-            self.follow_to = newest;
+            self.queue = newest.into_iter().collect();
         }
     }
 
@@ -511,6 +569,7 @@ impl Session {
             self.ready = true;
             (self.sel, self.view, self.shown, self.pending) = (None, None, None, None);
             self.settled = false;
+            self.left = None;
             self.send(Cmd::SetSource(s));
         }
     }
@@ -584,6 +643,65 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real project, followed the way the window does it.
+    #[test]
+    fn follow_shows_every_file_and_lets_go_after_a_commit() {
+        let root = std::env::temp_dir().join(format!("watch-test-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let g = |args: &[&str]| crate::git::run(&root, &[&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"], args].concat()).unwrap();
+        let write = |names: &[&str], text: &str| names.iter().for_each(|n| std::fs::write(root.join(n), text).unwrap());
+        g(&["init", "-q", "-b", "main"]);
+        write(&["a.txt", "b.txt", "c.txt"], "one\n");
+        g(&["add", "."]);
+        g(&["commit", "-qm", "first"]);
+        let st = Settings { history: false, follow: true, ..Default::default() };
+        let mut s = Session::open(crate::git::open(&root).unwrap(), &st, Arc::new(|| ()));
+        let run = |s: &mut Session, secs: f32, done: &dyn Fn(&Session, &[String]) -> bool| {
+            let (end, mut seen) = (Instant::now() + Duration::from_secs_f32(secs), Vec::<String>::new());
+            while Instant::now() < end && !done(s, &seen) {
+                s.pump(&st);
+                if let (Some(Sel::Change(p)), Some(_)) = (&s.sel, &s.view)
+                    && seen.last() != Some(p)
+                {
+                    seen.push(p.clone());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            seen
+        };
+        run(&mut s, 10.0, &|s, _| s.ready);
+        // Three files saved in the same instant, as by a script.
+        write(&["a.txt", "b.txt", "c.txt"], "two\n");
+        let mut seen = run(&mut s, 15.0, &|s, seen| ["a.txt", "b.txt", "c.txt"].iter().all(|n| seen.iter().any(|x| x == n)) && s.waiting() == 0);
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, ["a.txt", "b.txt", "c.txt"], "each one is shown");
+        assert!(s.files.iter().all(|f| !s.unseen(f)));
+
+        // Part of the work is committed: go on to what is left.
+        let Some(Sel::Change(on_screen)) = s.sel.clone() else { panic!() };
+        g(&["commit", "-qm", "part", "--", &on_screen]);
+        run(&mut s, 10.0, &|s, _| s.sel != Some(Sel::Change(on_screen.clone())));
+        assert!(matches!(&s.sel, Some(Sel::Change(p)) if *p != on_screen), "{:?}", s.sel);
+        // All of it: nothing stays on screen.
+        g(&["commit", "-qam", "all"]);
+        run(&mut s, 10.0, &|s, _| s.sel.is_none());
+        assert!(s.sel.is_none() && s.view.is_none() && s.shown.is_none());
+        assert_eq!(s.last_commit().unwrap().subject, "all");
+        // An old edit opened from the timeline makes way in the Changes tab.
+        s.pick(Sel::Edit(0));
+        assert!(s.shown.is_some());
+        s.show_changes();
+        assert!(s.shown.is_none() && s.view.is_none());
+        // And the next edit is followed as before.
+        s.set_follow(true);
+        write(&["b.txt"], "three\n");
+        assert_eq!(run(&mut s, 10.0, &|_, seen| !seen.is_empty()), ["b.txt"]);
+        drop(s);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn history_follows_renames() {

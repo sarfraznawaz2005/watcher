@@ -36,7 +36,7 @@ const IDEAS: &[(&str, &[(&str, &str)])] = &[
     (
         "Watching and replaying",
         &[
-            ("Follow", "Watch work live. Jumps to each file as it is edited. Picking a file yourself pauses it, so you are never pulled away. Press F to resume."),
+            ("Follow", "Watch work live. Shows each file as it is edited, one after another when several are saved together. Picking a file yourself pauses it, so you are never pulled away. Press F to resume."),
             ("Step through edits", "Replay work that already happened. Shows one edit at a time and only what that edit changed. ‹ › stay within one file, ↑ ↓ go through all edits."),
             ("Unseen", "A file that changed since you last looked at it. Click the line that counts the files to mark them all as seen."),
         ],
@@ -232,6 +232,6 @@ fn colours(ui: &mut Ui, p: &Palette) {
 
     section(ui, "Dot in the top bar");
     dot(ui, p.add, "Green", "Working: a file was edited in the last 15 seconds.");
-    dot(ui, p.warn, "Amber", "Quiet: nothing has been edited since then.");
+    dot(ui, p.warn, "Amber", "Nothing has been saved since then. The agent may still be thinking, testing or building.");
     dot(ui, p.faint, "Grey", "Waiting: no edits since Watch was opened.");
 }

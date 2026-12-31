@@ -413,7 +413,7 @@ impl eframe::App for App {
         let mut title = "Watch".to_string();
         if let Some(s) = &mut self.session {
             s.pump(&self.st);
-            if s.follow_pending() {
+            if s.busy() {
                 ctx.request_repaint_after(Duration::from_millis(150));
             }
             if s.just_went_quiet() && self.st.alert_quiet && !ctx.input(|i| i.focused) {
@@ -557,7 +557,7 @@ impl App {
                         let n = s.recent_edits(Duration::from_secs(60));
                         format!("Working · {n} edit{} in the last minute", if n == 1 { "" } else { "s" })
                     }),
-                    Some(a) => (p.warn, format!("Quiet for {}", ago(a))),
+                    Some(a) => (p.warn, format!("Last edit {}", since(a))),
                     None => (p.faint, "Waiting for changes".to_string()),
                 };
                 // The buttons on the right come first; the rest only shows where it fits.
@@ -569,7 +569,7 @@ impl App {
                 };
                 let (dot, r) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4.0, color);
-                r.on_hover_text(&text);
+                r.on_hover_text(format!("{text}\nWatch sees saved files. It can’t see an agent thinking, running tests or building."));
                 if fits(ui, &text, 0.0) {
                     ui.label(RichText::new(text).color(p.dim));
                 }
@@ -595,7 +595,8 @@ impl App {
                     if icon_button(ui, p, if self.st.on_top { "\u{E77A}" } else { "\u{E718}" }, if self.st.on_top { "Stop keeping on top" } else { "Keep on top of other windows" }, true).clicked() {
                         self.st.on_top = !self.st.on_top;
                     }
-                    if pill(ui, p, "Follow", s.follow, "Jump to each file as it is edited (F). Picking a file yourself pauses this.").clicked() {
+                    let label = match s.waiting() { 0 => "Follow".to_string(), n => format!("Follow · {n} next") };
+                    if pill(ui, p, &label, s.follow, "Show each file as it is edited (F). Files saved together are shown one after another. Picking a file yourself pauses this.").clicked() {
                         let on = !s.follow;
                         s.set_follow(on);
                         self.st.follow = on;
@@ -691,6 +692,7 @@ impl App {
                     s.filter.clear();
                     s.scroll_list = true;
                     match t {
+                        Tab::Changes => s.show_changes(),
                         Tab::Commits if s.commits.is_none() => s.send(Cmd::LoadCommits),
                         Tab::Files if s.all_files.is_none() => s.send(Cmd::LoadFiles),
                         _ => {}
@@ -1079,6 +1081,13 @@ impl App {
         egui::CentralPanel::no_frame().frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let Some(f) = s.shown.clone() else {
+                if let Some(c) = s.last_commit().cloned().filter(|_| s.source == Source::Uncommitted && s.files.is_empty()) {
+                    center_message(ui, p, "Everything is committed", &format!("“{}”, {}", c.subject, since(age(std::time::UNIX_EPOCH + Duration::from_secs(c.time)))));
+                    ui.add_space(12.0);
+                    let go = ui.vertical_centered(|ui| ui.button("See what was committed").clicked()).inner;
+                    open_commit(s, go.then_some(c));
+                    return;
+                }
                 let (a, b) = if s.ready { ("Nothing to show yet", "When a file in this project changes, its diff appears here.") } else { ("Reading the project…", "") };
                 center_message(ui, p, a, b);
                 return;
